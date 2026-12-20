@@ -1,0 +1,36 @@
+# antigravity-feishu-relay (agy-lark-relay)
+
+> Native Google Antigravity 2.0 plugin (Sidecar + Skills + Hooks) for controlling live Antigravity Desktop conversations from a 1v1 Feishu / Lark bot chat.
+
+- Repository: https://github.com/jiangyz-125/antigravity-feishu-relay
+- License: MIT
+- Runtime: Node.js >= 20, macOS / Linux, Google Antigravity 2.0
+- Platforms: Feishu (China, open.feishu.cn) and Lark (International, open.larksuite.com)
+- Transport: Official Feishu / Lark WebSocket Long Connection (no public IP, no domain, no third-party relay server)
+
+## What It Solves
+Most Feishu / Lark bridges for AI coding agents spawn isolated headless CLI or Docker sessions separate from the desktop app, or require group chats with admin-approved `im:message.group_msg` scopes.
+`antigravity-feishu-relay` connects directly to live Google Antigravity 2.0 Desktop conversations inside a single 1v1 bot private chat:
+- Replies in a Feishu/Lark thread inject directly into that exact Antigravity Desktop conversation via local `agentapi` + `ConversationService` RPC (`127.0.0.1`).
+- Prompts and images sent on Desktop mirror back into the same Feishu/Lark thread in chronological order.
+- Desktop pinned conversations auto-pin 1:1 to Feishu's top-right Pin drawer for one-click jumping.
+- Compact 1-line Schema 2.0 live status cards show real-time status (including active subagent count `等子任务 (N)`), model name, and reasoning effort.
+- Main chatbox messages create new Antigravity Desktop conversations automatically.
+
+## Permissions Required (Zero Sensitive Scopes)
+Uses only 10 standard auto-approved Feishu / Lark bot scopes (batch-importable via `docs/feishu-permissions.json`):
+`im:chat:read`, `im:message:readonly`, `im:message:send_as_bot`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:message.pins:read`, `im:message.pins:write_only`, `im:message.reactions:read`, `im:message.reactions:write_only`, `im:resource`.
+Does NOT require `im:message.group_msg`.
+
+## Install
+```bash
+git clone https://github.com/jiangyz-125/antigravity-feishu-relay.git && cd antigravity-feishu-relay && npm i && npm run build && node dist/cli.js install
+```
+Pass `--domain lark` for international Lark. Then send `/ls` in your 1v1 bot chat to auto-pair.
+
+## Key Files
+- `README.md`: English quick start and documentation
+- `README.zh-CN.md`: Chinese documentation (简体中文 / 飞书)
+- `docs/feishu-permissions.json`: Batch-importable Feishu Open Platform permissions
+- `CHANGELOG.md`: Release history
+- `plugin/plugin.json`: Antigravity 2.0 plugin manifest

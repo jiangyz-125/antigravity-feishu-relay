@@ -1,10 +1,10 @@
 <div align="center">
 
-# agy-lark-relay
+# antigravity-feishu-relay (`agy-lark-relay`)
 
-**Control your live Antigravity 2.0 Desktop sessions from a 1v1 Feishu / Lark chat.**
+**Control your live Google Antigravity 2.0 Desktop sessions from a 1v1 Feishu / Lark bot chat.**
 
-[![CI](https://github.com/jiangyz-125/agy-lark-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/jiangyz-125/agy-lark-relay/actions/workflows/ci.yml)
+[![CI](https://github.com/jiangyz-125/antigravity-feishu-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/jiangyz-125/antigravity-feishu-relay/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.0%20Plugin-6E56CF)](#)
@@ -40,7 +40,7 @@ Requires macOS / Linux, **Node.js >= 20**, **Antigravity 2.0**, and a Feishu or 
 1. **Create a bot (2 min)** — Open [Feishu](https://open.feishu.cn/app) or [Lark](https://open.larksuite.com/app) Console → create app → enable **Bot** → batch-import [`docs/feishu-permissions.json`](./docs/feishu-permissions.json) → under **Events & Callbacks**, pick **Long Connection (WebSocket)** and add event `im.message.receive_v1` + callback `card.action.trigger` → publish to yourself → copy **App ID** & **App Secret**.
 2. **Install** — Antigravity auto-starts the bundled sidecar (pass `--domain lark` for international Lark):
    ```bash
-   git clone https://github.com/jiangyz-125/agy-lark-relay.git && cd agy-lark-relay && npm i && npm run build && node dist/cli.js install
+   git clone https://github.com/jiangyz-125/antigravity-feishu-relay.git && cd antigravity-feishu-relay && npm i && npm run build && node dist/cli.js install
    ```
 3. **Pair** — Send `/ls` in your bot's 1v1 chat to auto-pair and pin the directory card. Reply inside any card thread to continue that session, or message the main box to start a new one.
 

@@ -5,13 +5,13 @@
   "type": "module",
   "license": "MIT",
   "author": "jiangyz-125",
-  "homepage": "https://github.com/jiangyz-125/agy-lark-relay#readme",
+  "homepage": "https://github.com/jiangyz-125/antigravity-feishu-relay#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jiangyz-125/agy-lark-relay.git"
+    "url": "git+https://github.com/jiangyz-125/antigravity-feishu-relay.git"
   },
   "bugs": {
-    "url": "https://github.com/jiangyz-125/agy-lark-relay/issues"
+    "url": "https://github.com/jiangyz-125/antigravity-feishu-relay/issues"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -23,6 +23,7 @@
     "dist",
     "plugin",
     "docs/feishu-permissions.json",
+    "llms.txt",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",

@@ -1,10 +1,10 @@
 <div align="center">
 
-# agy-lark-relay
+# antigravity-feishu-relay (`agy-lark-relay`)
 
-**在飞书 / Lark 1v1 私聊里，直接接管电脑上正在运行的 Antigravity 2.0 对话。**
+**在飞书 / Lark 1v1 私聊里，直接接管电脑上正在运行的 Google Antigravity 2.0 对话。**
 
-[![CI](https://github.com/jiangyz-125/agy-lark-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/jiangyz-125/agy-lark-relay/actions/workflows/ci.yml)
+[![CI](https://github.com/jiangyz-125/antigravity-feishu-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/jiangyz-125/antigravity-feishu-relay/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.0%20Plugin-6E56CF)](#)
@@ -40,7 +40,7 @@
 1. **创建机器人（2 分钟）** — 打开 [飞书](https://open.feishu.cn/app) 或 [Lark](https://open.larksuite.com/app) 开放平台 → 新建应用 → 开启 **机器人** → 批量导入 [`docs/feishu-permissions.json`](./docs/feishu-permissions.json) → **事件与回调** 选 **长连接（WebSocket）** 并添加事件 `im.message.receive_v1` + 回调 `card.action.trigger` → 发布给「仅自己可见」→ 复制 **App ID** 和 **App Secret**。
 2. **安装** — Antigravity 会自动拉起内置 Sidecar（国际版 Lark 加 `--domain lark`）：
    ```bash
-   git clone https://github.com/jiangyz-125/agy-lark-relay.git && cd agy-lark-relay && npm i && npm run build && node dist/cli.js install
+   git clone https://github.com/jiangyz-125/antigravity-feishu-relay.git && cd antigravity-feishu-relay && npm i && npm run build && node dist/cli.js install
    ```
 3. **自动配对** — 在机器人 1v1 私聊发 `/ls`，自动绑定账号并置顶目录卡。在卡片话题里回复可续聊对应桌面会话，主输入框发消息则开启新对话。
 
