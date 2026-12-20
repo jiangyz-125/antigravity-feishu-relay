@@ -1,0 +1,57 @@
+{
+  "name": "agy-lark-relay",
+  "version": "2.7.0",
+  "description": "Bidirectional 1v1 Feishu / Lark relay for Antigravity 2.0 — pinned directory card, live status cards, and headless Markdown replies.",
+  "type": "module",
+  "license": "MIT",
+  "author": "jiangyz-125",
+  "homepage": "https://github.com/jiangyz-125/agy-lark-relay#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jiangyz-125/agy-lark-relay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jiangyz-125/agy-lark-relay/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agy-lark-relay": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "plugin",
+    "docs/feishu-permissions.json",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.77.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "plugin",
+    "feishu",
+    "lark",
+    "relay",
+    "sidecar",
+    "ai-agent",
+    "mobile",
+    "chatops"
+  ]
+}

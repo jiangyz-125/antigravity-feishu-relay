@@ -1,0 +1,16 @@
+{
+  "name": "agy-lark-relay",
+  "displayName": "AGY Lark Relay",
+  "description": "Bidirectional 1v1 Feishu/Lark relay for Antigravity 2.0 with a pinned directory card, live status cards, and headless Markdown replies.",
+  "version": "2.7.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/handover",
+    "/handback"
+  ],
+  "author": {
+    "name": "agy-lark-relay contributors"
+  },
+  "homepage": "https://github.com/your-username/agy-lark-relay",
+  "repository": "https://github.com/your-username/agy-lark-relay"
+}

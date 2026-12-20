@@ -1,0 +1,24 @@
+{
+  "agy-lark-relay": {
+    "PreInvocation": [
+      {
+        "command": "node dist/hooks/pre-invocation.js"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "node dist/hooks/stop.js"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "command": "node dist/hooks/ask-question.js"
+          }
+        ]
+      }
+    ]
+  }
+}

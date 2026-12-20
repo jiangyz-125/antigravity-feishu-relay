@@ -1,0 +1,9 @@
+{
+  "command": "node",
+  "args": [
+    "dist/sidecar.js"
+  ],
+  "restart_policy": "always",
+  "display_name": "AGY Lark Relay",
+  "description": "Bidirectional Feishu/Lark thread relay for pinned Antigravity conversations."
+}
