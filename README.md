@@ -40,10 +40,6 @@ Requires macOS / Linux, **Node.js >= 20**, **Antigravity 2.0**, and a Feishu or 
 1. **Create a bot (2 min)** — Open [Feishu](https://open.feishu.cn/app) or [Lark](https://open.larksuite.com/app) Console → create app → enable **Bot** → batch-import [`docs/feishu-permissions.json`](./docs/feishu-permissions.json) → under **Events & Callbacks**, pick **Long Connection (WebSocket)** and add event `im.message.receive_v1` + callback `card.action.trigger` → publish to yourself → copy **App ID** & **App Secret**.
 2. **Install** — Antigravity auto-starts the bundled sidecar (pass `--domain lark` for international Lark):
    ```bash
-   npx agy-lark-relay install
-   ```
-   Or from source:
-   ```bash
    git clone https://github.com/jiangyz-125/agy-lark-relay.git && cd agy-lark-relay && npm i && npm run build && node dist/cli.js install
    ```
 3. **Pair** — Send `/ls` in your bot's 1v1 chat to auto-pair and pin the directory card. Reply inside any card thread to continue that session, or message the main box to start a new one.
