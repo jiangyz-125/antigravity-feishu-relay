@@ -64,8 +64,26 @@ export interface RelayEngineOptions {
 type RelayCommand = "on" | "off" | "status" | "ls" | "reset";
 
 const DEFAULT_CALLBACK_DEADLINE_MS = 2000;
+const LIVE_CARD_PATCH_CONCURRENCY = 4;
 const MAX_UPLOAD_IMAGES_PER_REPLY = 4;
 const MD_IMAGE_TOKEN_RE = /!\[([^\]]*)\]\(([^)\r\n]+)\)/g;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+}
 
 function resolveLocalImagePath(rawTarget: string): string | undefined {
   let target = rawTarget.trim();
@@ -171,6 +189,8 @@ export class RelayEngine {
   private readonly backgroundSyncs = new Set<Promise<void>>();
   private readonly inFlightCardPatches = new Map<string, string>();
   private directoryChain: Promise<void> = Promise.resolve();
+  private relaySwitchChain: Promise<void> = Promise.resolve();
+  private relaySwitchGeneration = 0;
   private lastDirectoryFingerprint?: string;
   private periodicSyncRunning = false;
   private readonly saveEnv: typeof saveEnvValues;
@@ -272,18 +292,37 @@ export class RelayEngine {
     const chatId = this.requirePairedChatId();
     const conversations = await this.opts.agyClient.listConversations();
     const pinnedCount = conversations.filter(c => c.pinned && !c.archived).length;
+    const gen = ++this.relaySwitchGeneration;
 
     await this.opts.stateStore.setActive(true);
 
-    const reconciled = await this.reconcilePinnedAndLiveCards(chatId, conversations, {
-      forcePatchExisting: true,
-      autoOpenPinned: true,
+    let reconciled: Awaited<ReturnType<RelayEngine["reconcilePinnedAndLiveCards"]>> = {
+      openedPinned: 0,
+      patchedCards: 0,
+      failedCards: 0,
+      pinnedCount: 0,
+      unpinnedCount: 0,
+      backfilledEntries: 0,
+      healedStuckCount: 0,
+      conversations: [],
+    };
+    await this.serializeRelaySwitch(async () => {
+      if (!this.isRelaySwitchCurrent(gen, true)) return;
+      reconciled = await this.reconcilePinnedAndLiveCards(chatId, conversations, {
+        forcePatchExisting: true,
+        autoOpenPinned: true,
+        requireActive: true,
+        shouldContinue: () => this.isRelaySwitchCurrent(gen, true),
+        concurrency: LIVE_CARD_PATCH_CONCURRENCY,
+      });
     });
 
-    const dirRes = await this.ensureDirectoryCardUpdated(conversations, {
-      createIfMissing: true,
-      skipMessageId: options.skipDirectoryMessageId,
-    });
+    const dirRes = this.isRelaySwitchCurrent(gen, true)
+      ? await this.ensureDirectoryCardUpdated(conversations, {
+          createIfMissing: true,
+          skipMessageId: options.skipDirectoryMessageId,
+        })
+      : { messageId: this.opts.stateStore.getDirectoryCard()?.messageId, action: "patched" as const };
 
     return {
       active: true,
@@ -418,36 +457,25 @@ export class RelayEngine {
   }
 
   async handback(options: { skipDirectoryMessageId?: string } = {}): Promise<{ active: false; patchedCards: number }> {
+    const gen = ++this.relaySwitchGeneration;
     await this.opts.stateStore.setActive(false);
     const chatId = this.config.relayChatId;
     let patchedCards = 0;
 
     if (chatId) {
-      for (const mapping of this.opts.stateStore.listMappings()) {
-        if (mapping.chatId !== chatId || !mapping.hasLiveCard) continue;
-        const cardInput: LiveStatusCardInput = {
-          conversationId: mapping.conversationId,
-          title: mapping.title,
-          status: "inactive",
-          modelName: mapping.modelName,
-          updatedAt: mapping.lastUpdatedAt,
-          pinned: mapping.pinned,
-        };
-        const card = buildLiveStatusCard(cardInput);
-        try {
-          await this.opts.gateway.patchCard(mapping.threadRootId, card);
-          patchedCards++;
-          await this.opts.stateStore.updateConversationMeta(mapping.conversationId, {
-            lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
-          });
-        } catch (err) {
-          this.log(`Failed to grey out live card ${mapping.threadRootId}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-
-      await this.refreshDirectoryCardInPlace({ skipMessageId: options.skipDirectoryMessageId }).catch(err => {
-        this.log(`Failed to grey out directory card: ${err instanceof Error ? err.message : String(err)}`);
+      await this.serializeRelaySwitch(async () => {
+        if (!this.isRelaySwitchCurrent(gen, false)) return;
+        patchedCards = await this.greyOutLiveCards(chatId, {
+          forcePatch: true,
+          shouldContinue: () => this.isRelaySwitchCurrent(gen, false),
+        });
       });
+
+      if (this.isRelaySwitchCurrent(gen, false)) {
+        await this.refreshDirectoryCardInPlace({ skipMessageId: options.skipDirectoryMessageId }).catch(err => {
+          this.log(`Failed to grey out directory card: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
     }
 
     return { active: false, patchedCards };
@@ -543,9 +571,13 @@ export class RelayEngine {
         return Boolean(existing && existing.hasLiveCard === true && existing.chatId === action.chatId);
       })();
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const work = this.executeCardAction(action);
+    const settledWork = work.finally(() => {
+      if (timer) clearTimeout(timer);
+    });
     const timeout = new Promise<CardActionResult>(resolve => {
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         resolve({
           toast: {
             type: "info",
@@ -562,10 +594,10 @@ export class RelayEngine {
     });
 
     return Promise.race([
-      work.then(res => res),
+      settledWork.then(res => res),
       timeout.then(res => {
         // Keep async work running safely and patch target card if needed when it completes.
-        void work.then(
+        void settledWork.then(
           async finalRes => {
             if (finalRes.card) {
               await this.opts.gateway.patchCard(action.messageId, finalRes.card).catch(() => {
@@ -1075,9 +1107,15 @@ export class RelayEngine {
 
   async waitForIdle(): Promise<void> {
     while (this.conversationChains.size > 0 || this.backgroundSyncs.size > 0) {
-      await Promise.all([...this.conversationChains.values(), ...this.backgroundSyncs, this.directoryChain]);
+      await Promise.all([
+        ...this.conversationChains.values(),
+        ...this.backgroundSyncs,
+        this.directoryChain,
+        this.relaySwitchChain,
+      ]);
     }
     await this.directoryChain;
+    await this.relaySwitchChain;
     await this.reactions.waitForIdle();
     await this.opts.stateStore.flush();
   }
@@ -1129,68 +1167,90 @@ export class RelayEngine {
 
   private async ensureActiveFromUserAction(skipConversationId?: string): Promise<void> {
     if (this.opts.stateStore.isActive()) return;
+    const gen = ++this.relaySwitchGeneration;
     await this.opts.stateStore.setActive(true);
-    this.trackBackground(this.syncCardsAfterAutoWakeup(skipConversationId));
+    this.trackBackground(this.syncCardsAfterAutoWakeup(skipConversationId, gen));
   }
 
-  private async syncCardsAfterAutoWakeup(skipConversationId?: string): Promise<void> {
+  private async syncCardsAfterAutoWakeup(skipConversationId?: string, gen?: number): Promise<void> {
     const chatId = this.config.relayChatId;
     if (!chatId) return;
+    const shouldContinue = () =>
+      gen !== undefined ? this.isRelaySwitchCurrent(gen, true) : this.opts.stateStore.isActive();
 
-    const conversations = await this.opts.agyClient.listConversations().catch(() => undefined);
-    const byId = new Map((conversations ?? []).map(c => [c.conversationId, c]));
+    await this.serializeRelaySwitch(async () => {
+      if (!shouldContinue()) return;
+      const conversations = await this.opts.agyClient.listConversations().catch(() => undefined);
+      if (!shouldContinue()) return;
+      const byId = new Map((conversations ?? []).map(c => [c.conversationId, c]));
 
-    for (const mapping of this.opts.stateStore.listMappings()) {
-      if (mapping.chatId !== chatId || !mapping.hasLiveCard) continue;
-      if (skipConversationId && mapping.conversationId === skipConversationId) continue;
+      const candidates = this.opts.stateStore
+        .listMappings()
+        .filter(
+          mapping =>
+            mapping.chatId === chatId &&
+            mapping.hasLiveCard &&
+            (!skipConversationId || mapping.conversationId !== skipConversationId),
+        );
 
-      const conv = byId.get(mapping.conversationId);
-      const transcriptPath = getDefaultTranscriptPath(mapping.conversationId, this.opts.dataDir);
-      const activeSubagentCount = await this.getActiveSubagentCount(mapping.conversationId);
-      const activeBackgroundTaskCount = await this.getActiveBackgroundTaskCount(transcriptPath);
-      const { effectivelyRunning, waitingForDependents, runningDetail } = this.resolveEffectiveRunningState(
-        conv,
-        activeSubagentCount,
-        activeBackgroundTaskCount,
-        mapping,
-      );
-      const nextStatus: ConversationCardStatus = effectivelyRunning
-        ? "running"
-        : mapping.status === "waiting" || mapping.status === "error"
-          ? mapping.status
-          : "idle";
-      const nextErrorDetail = nextStatus === "error" ? mapping.lastErrorDetail : undefined;
-      const nextUpdatedAt = pickLatestIso(conv?.updateTime, mapping.lastUpdatedAt);
-      await this.opts.stateStore.updateConversationMeta(mapping.conversationId, {
-        status: nextStatus,
-        pinned: conv?.pinned ?? mapping.pinned,
-        waitingForDependents,
-        activeSubagentCount,
-        activeBackgroundTaskCount,
-        lastErrorDetail: nextErrorDetail,
-        lastUpdatedAt: nextUpdatedAt,
-      });
-      const cardInput: LiveStatusCardInput = {
-        conversationId: mapping.conversationId,
-        title: conv?.title ?? mapping.title,
-        status: nextStatus,
-        runningDetail,
-        modelName: mapping.modelName,
-        errorDetail: nextErrorDetail,
-        updatedAt: nextUpdatedAt,
-        pinned: conv?.pinned ?? mapping.pinned,
-      };
-      await this.opts.gateway
-        .patchCard(mapping.threadRootId, buildLiveStatusCard(cardInput))
-        .then(async () => {
-          await this.opts.stateStore.updateConversationMeta(mapping.conversationId, {
-            lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
+      await runWithConcurrency(candidates, LIVE_CARD_PATCH_CONCURRENCY, async mapping => {
+        if (!shouldContinue()) return;
+        await this.serializeConversation(mapping.conversationId, async () => {
+          if (!shouldContinue()) return;
+          const current = this.opts.stateStore.findByConversationId(mapping.conversationId);
+          if (!current || current.chatId !== chatId || !current.hasLiveCard) return;
+
+          const conv = byId.get(current.conversationId);
+          const transcriptPath = getDefaultTranscriptPath(current.conversationId, this.opts.dataDir);
+          const activeSubagentCount = await this.getActiveSubagentCount(current.conversationId);
+          const activeBackgroundTaskCount = await this.getActiveBackgroundTaskCount(transcriptPath);
+          const { effectivelyRunning, waitingForDependents, runningDetail } = this.resolveEffectiveRunningState(
+            conv,
+            activeSubagentCount,
+            activeBackgroundTaskCount,
+            current,
+          );
+          const nextStatus: ConversationCardStatus = effectivelyRunning
+            ? "running"
+            : current.status === "waiting" || current.status === "error"
+              ? current.status
+              : "idle";
+          const nextErrorDetail = nextStatus === "error" ? current.lastErrorDetail : undefined;
+          const nextUpdatedAt = pickLatestIso(conv?.updateTime, current.lastUpdatedAt);
+          await this.opts.stateStore.updateConversationMeta(current.conversationId, {
+            status: nextStatus,
+            pinned: conv?.pinned ?? current.pinned,
+            waitingForDependents,
+            activeSubagentCount,
+            activeBackgroundTaskCount,
+            lastErrorDetail: nextErrorDetail,
+            lastUpdatedAt: nextUpdatedAt,
           });
-        })
-        .catch(() => undefined);
-    }
+          const cardInput: LiveStatusCardInput = {
+            conversationId: current.conversationId,
+            title: conv?.title ?? current.title,
+            status: nextStatus,
+            runningDetail,
+            modelName: current.modelName,
+            errorDetail: nextErrorDetail,
+            updatedAt: nextUpdatedAt,
+            pinned: conv?.pinned ?? current.pinned,
+          };
+          await this.opts.gateway
+            .patchCard(current.threadRootId, buildLiveStatusCard(cardInput))
+            .then(async () => {
+              await this.opts.stateStore.updateConversationMeta(current.conversationId, {
+                lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
+              });
+            })
+            .catch(() => undefined);
+        });
+      });
 
-    await this.refreshDirectoryCardInPlace({ conversations }).catch(() => undefined);
+      if (shouldContinue()) {
+        await this.refreshDirectoryCardInPlace({ conversations }).catch(() => undefined);
+      }
+    });
   }
 
   private trackBackground(promise: Promise<unknown>): void {
@@ -1306,35 +1366,103 @@ export class RelayEngine {
 
     if (action.kind === "toggle_relay") {
       const wasActive = this.opts.stateStore.isActive();
+      const desiredActive = action.target ? action.target === "on" : !wasActive;
+      const gen = ++this.relaySwitchGeneration;
+
+      await this.opts.stateStore.setActive(desiredActive);
+
       const currentDir = this.opts.stateStore.getDirectoryCard();
       const isCurrentDirCard = !currentDir || currentDir.messageId === action.messageId;
 
-      if (wasActive) {
-        await this.handback({ skipDirectoryMessageId: isCurrentDirCard ? action.messageId : undefined });
-      } else {
-        await this.handover({ skipDirectoryMessageId: isCurrentDirCard ? action.messageId : undefined });
+      let conversations: AgyConversation[] | undefined;
+      try {
+        conversations = await this.opts.agyClient.listConversations();
+      } catch (err) {
+        this.log(
+          `Failed to list conversations during toggle_relay (${desiredActive ? "on" : "off"}): ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
 
-      const conversations = await this.opts.agyClient.listConversations();
-      const { card, fingerprint } = this.buildDirectoryCardPayload(action.chatId, conversations);
-
-      if (!isCurrentDirCard && currentDir) {
-        await this.opts.gateway
-          .patchCard(currentDir.messageId, card)
-          .then(() => {
-            this.lastDirectoryFingerprint = fingerprint;
-          })
-          .catch(() => undefined);
-      } else if (isCurrentDirCard) {
-        this.lastDirectoryFingerprint = fingerprint;
+      let card: Record<string, unknown> | undefined;
+      if (conversations) {
+        const built = this.buildDirectoryCardPayload(action.chatId, conversations);
+        if (isCurrentDirCard) {
+          card = built.card;
+          this.lastDirectoryFingerprint = built.fingerprint;
+        } else if (currentDir) {
+          this.trackBackground(
+            this.opts.gateway
+              .patchCard(currentDir.messageId, built.card)
+              .then(() => {
+                if (this.isRelaySwitchCurrent(gen, desiredActive)) {
+                  this.lastDirectoryFingerprint = built.fingerprint;
+                }
+              })
+              .catch(err => {
+                this.log(
+                  `Failed to patch latest directory card during toggle_relay: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }),
+          );
+        }
       }
+
+      this.trackBackground(
+        this.serializeRelaySwitch(async () => {
+          if (!this.isRelaySwitchCurrent(gen, desiredActive)) return;
+
+          if (desiredActive) {
+            let convList = conversations;
+            if (!convList) {
+              try {
+                convList = await this.opts.agyClient.listConversations();
+              } catch (err) {
+                this.log(
+                  `Failed to list conversations for background handover sweep: ${err instanceof Error ? err.message : String(err)}`,
+                );
+                return;
+              }
+            }
+            if (!this.isRelaySwitchCurrent(gen, true)) return;
+
+            const reconciled = await this.reconcilePinnedAndLiveCards(action.chatId, convList, {
+              forcePatchExisting: !wasActive,
+              autoOpenPinned: true,
+              requireActive: true,
+              shouldContinue: () => this.isRelaySwitchCurrent(gen, true),
+              concurrency: LIVE_CARD_PATCH_CONCURRENCY,
+            });
+
+            if (reconciled.openedPinned > 0 && this.isRelaySwitchCurrent(gen, true)) {
+              await this.refreshDirectoryCardInPlace({ conversations: convList }).catch(err => {
+                this.log(
+                  `Failed to refresh directory card after background handover sweep: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              });
+            }
+          } else {
+            await this.greyOutLiveCards(action.chatId, {
+              forcePatch: wasActive,
+              shouldContinue: () => this.isRelaySwitchCurrent(gen, false),
+            });
+          }
+        }),
+      );
+
+      const toastContent = desiredActive
+        ? wasActive
+          ? "交接已开启"
+          : "已开启全局交接"
+        : wasActive
+          ? "已关闭交接（桌面端控制中）"
+          : "交接已关闭（桌面端控制中）";
 
       return {
         toast: {
-          type: wasActive ? "info" : "success",
-          content: wasActive ? "已关闭交接（桌面端控制中）" : "已开启全局交接",
+          type: desiredActive ? "success" : "info",
+          content: toastContent,
         },
-        ...(isCurrentDirCard ? { card } : {}),
+        ...(isCurrentDirCard && card ? { card } : {}),
       };
     }
 
@@ -1345,7 +1473,9 @@ export class RelayEngine {
     action: Extract<RelayCardAction, { kind: "open_conv" }>,
   ): Promise<CardActionResult> {
     const wasInactive = !this.opts.stateStore.isActive();
+    let wakeGen: number | undefined;
     if (wasInactive) {
+      wakeGen = ++this.relaySwitchGeneration;
       await this.opts.stateStore.setActive(true);
     }
 
@@ -1484,8 +1614,8 @@ export class RelayEngine {
 
     await this.refreshDirectoryCardInPlace().catch(() => undefined);
 
-    if (wasInactive) {
-      this.trackBackground(this.syncCardsAfterAutoWakeup(action.conversationId));
+    if (wasInactive && wakeGen !== undefined) {
+      this.trackBackground(this.syncCardsAfterAutoWakeup(action.conversationId, wakeGen));
     }
 
     const shortTitle = clipChars(openedTitle, 16);
@@ -1951,6 +2081,52 @@ export class RelayEngine {
     return { card, fingerprint };
   }
 
+  private async greyOutLiveCards(
+    chatId: string,
+    options: { forcePatch?: boolean; shouldContinue?: () => boolean } = {},
+  ): Promise<number> {
+    let patchedCards = 0;
+    const candidates = this.opts.stateStore
+      .listMappings()
+      .filter(mapping => mapping.chatId === chatId && mapping.hasLiveCard);
+
+    await runWithConcurrency(candidates, LIVE_CARD_PATCH_CONCURRENCY, async mapping => {
+      if (options.shouldContinue && !options.shouldContinue()) return;
+      await this.serializeConversation(mapping.conversationId, async () => {
+        if (options.shouldContinue && !options.shouldContinue()) return;
+        const current = this.opts.stateStore.findByConversationId(mapping.conversationId);
+        if (!current || current.chatId !== chatId || !current.hasLiveCard) return;
+
+        const cardInput: LiveStatusCardInput = {
+          conversationId: current.conversationId,
+          title: current.title,
+          status: "inactive",
+          modelName: current.modelName,
+          updatedAt: current.lastUpdatedAt,
+          pinned: current.pinned,
+        };
+        const desiredCardHash = computeLiveCardFingerprint(cardInput);
+        if (!options.forcePatch && current.lastRenderedCardHash === desiredCardHash) {
+          return;
+        }
+        const card = buildLiveStatusCard(cardInput);
+        try {
+          await this.opts.gateway.patchCard(current.threadRootId, card);
+          patchedCards++;
+          await this.opts.stateStore.updateConversationMeta(current.conversationId, {
+            lastRenderedCardHash: desiredCardHash,
+          });
+        } catch (err) {
+          this.log(
+            `Failed to grey out live card ${current.threadRootId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
+    });
+
+    return patchedCards;
+  }
+
   private async reconcilePinnedAndLiveCards(
     chatId: string,
     conversations: AgyConversation[],
@@ -1959,6 +2135,8 @@ export class RelayEngine {
       autoOpenPinned: boolean;
       requireActive?: boolean;
       backfillMissedTurns?: boolean;
+      shouldContinue?: () => boolean;
+      concurrency?: number;
     },
   ): Promise<{
     openedPinned: number;
@@ -1983,9 +2161,11 @@ export class RelayEngine {
 
     if (options.autoOpenPinned) {
       for (const conv of conversations) {
+        if (options.shouldContinue && !options.shouldContinue()) break;
         if (!conv.pinned || conv.archived) continue;
         try {
           await this.serializeConversation(conv.conversationId, async () => {
+            if (options.shouldContinue && !options.shouldContinue()) return;
             if (options.requireActive && !this.opts.stateStore.isActive()) return;
             const existing = this.opts.stateStore.findByConversationId(conv.conversationId);
             if (existing && existing.chatId === chatId && existing.hasLiveCard === true) {
@@ -2068,11 +2248,19 @@ export class RelayEngine {
       }
     }
 
-    for (const mapping of this.opts.stateStore.listMappings()) {
-      if (mapping.chatId !== chatId || newlyCreatedIds.has(mapping.conversationId)) continue;
-      try {
-        await this.serializeConversation(mapping.conversationId, async () => {
-          if (options.requireActive && !this.opts.stateStore.isActive()) return;
+    const mappingsToReconcile = this.opts.stateStore
+      .listMappings()
+      .filter(mapping => mapping.chatId === chatId && !newlyCreatedIds.has(mapping.conversationId));
+
+    await runWithConcurrency(
+      mappingsToReconcile,
+      options.concurrency ?? LIVE_CARD_PATCH_CONCURRENCY,
+      async mapping => {
+        if (options.shouldContinue && !options.shouldContinue()) return;
+        try {
+          await this.serializeConversation(mapping.conversationId, async () => {
+            if (options.shouldContinue && !options.shouldContinue()) return;
+            if (options.requireActive && !this.opts.stateStore.isActive()) return;
           const current = this.opts.stateStore.findByConversationId(mapping.conversationId);
           if (!current || current.chatId !== chatId) return;
 
@@ -2271,14 +2459,15 @@ export class RelayEngine {
             threadRootId: current.threadRootId,
             status: didPatchCard ? "patched" : "reused",
           });
-        });
-      } catch (err) {
-        failedCards++;
-        this.log(
-          `Failed to reconcile live card ${mapping.conversationId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+          });
+        } catch (err) {
+          failedCards++;
+          this.log(
+            `Failed to reconcile live card ${mapping.conversationId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      },
+    );
 
     return {
       openedPinned,
@@ -2467,6 +2656,16 @@ export class RelayEngine {
     const next = this.directoryChain.then(work, work);
     this.directoryChain = next.catch(() => undefined);
     return next;
+  }
+
+  private serializeRelaySwitch(work: () => Promise<void>): Promise<void> {
+    const next = this.relaySwitchChain.then(work, work);
+    this.relaySwitchChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private isRelaySwitchCurrent(gen: number, expectedActive: boolean): boolean {
+    return this.relaySwitchGeneration === gen && this.opts.stateStore.isActive() === expectedActive;
   }
 
   private async getActiveSubagentCount(conversationId: string): Promise<number> {

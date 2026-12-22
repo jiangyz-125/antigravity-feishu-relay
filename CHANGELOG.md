@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.7.3]
+
+### Fixed
+- **Instant & Idempotent Directory Toggle Button**: Added explicit `target: "on" | "off"` callback payloads to the directory card's `▶ 开启交接` / `⏸ 关闭交接` button (while remaining backwards-compatible with legacy cards) so rapid double-clicks on `▶ 开启交接` stay idempotently ON and can never accidentally trigger `handback()`.
+- **Sub-300ms Card Callback & Background Live-Card Sweep**: Decoupled `toggle_relay` card callbacks from live-card patching so the directory card flips state immediately inside the Feishu callback deadline (never falling back to `"正在处理中..."`), while running live-card reconciliation and grey-out sweeps asynchronously with bounded concurrency (4) and monotonic generation guards that abort stale sweeps on rapid ON/OFF flips.
+
+---
+
 ## [2.7.2]
 
 ### Added

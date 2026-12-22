@@ -191,7 +191,65 @@ describe("feishu wire decoder", () => {
       },
       APP_ID,
     );
-    assert.equal(toggle?.kind, "toggle_relay");
+    assert.deepEqual(toggle, {
+      kind: "toggle_relay",
+      eventId: "evt_card3",
+      messageId: "om_dir1",
+      chatId: CHAT_ID,
+      openId: OWNER_OPEN_ID,
+    });
+    assert.equal("target" in toggle!, false);
+
+    const toggleOn = decodeCardAction(
+      {
+        app_id: APP_ID,
+        event_id: "evt_card3_on",
+        operator: { open_id: OWNER_OPEN_ID },
+        context: { open_message_id: "om_dir1", open_chat_id: CHAT_ID },
+        action: { tag: "button", value: { kind: "agy_relay", action: "toggle_relay", target: "on" } },
+      },
+      APP_ID,
+    );
+    assert.deepEqual(toggleOn, {
+      kind: "toggle_relay",
+      target: "on",
+      eventId: "evt_card3_on",
+      messageId: "om_dir1",
+      chatId: CHAT_ID,
+      openId: OWNER_OPEN_ID,
+    });
+
+    const toggleOff = decodeCardAction(
+      {
+        app_id: APP_ID,
+        event_id: "evt_card3_off",
+        operator: { open_id: OWNER_OPEN_ID },
+        context: { open_message_id: "om_dir1", open_chat_id: CHAT_ID },
+        action: { tag: "button", value: { kind: "agy_relay", action: "toggle_relay", target: "off" } },
+      },
+      APP_ID,
+    );
+    assert.deepEqual(toggleOff, {
+      kind: "toggle_relay",
+      target: "off",
+      eventId: "evt_card3_off",
+      messageId: "om_dir1",
+      chatId: CHAT_ID,
+      openId: OWNER_OPEN_ID,
+    });
+
+    const toggleInvalidTarget = decodeCardAction(
+      {
+        app_id: APP_ID,
+        event_id: "evt_card3_bad",
+        operator: { open_id: OWNER_OPEN_ID },
+        context: { open_message_id: "om_dir1", open_chat_id: CHAT_ID },
+        action: { tag: "button", value: { kind: "agy_relay", action: "toggle_relay", target: "bogus" } },
+      },
+      APP_ID,
+    );
+    assert.equal(toggleInvalidTarget?.kind, "toggle_relay");
+    assert.equal("target" in toggleInvalidTarget!, false);
 
     assert.equal(
       decodeCardAction(

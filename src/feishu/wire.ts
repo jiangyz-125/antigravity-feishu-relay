@@ -306,7 +306,15 @@ export function decodeCardAction(raw: unknown, appId: string): RelayCardAction |
     return { kind: "refresh_dir", eventId, messageId, chatId, openId };
   }
   if (value.action === "toggle_relay") {
-    return { kind: "toggle_relay", eventId, messageId, chatId, openId };
+    const target = value.target === "on" || value.target === "off" ? value.target : undefined;
+    return {
+      kind: "toggle_relay",
+      ...(target ? { target } : {}),
+      eventId,
+      messageId,
+      chatId,
+      openId,
+    };
   }
   return undefined;
 }

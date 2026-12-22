@@ -532,7 +532,11 @@ export function buildDirectoryCard(input: DirectoryCardInput): Record<string, un
       behaviors: [
         {
           type: "callback",
-          value: { kind: "agy_relay", action: "toggle_relay" },
+          value: {
+            kind: "agy_relay",
+            action: "toggle_relay",
+            target: input.active ? "off" : "on",
+          },
         },
       ],
     });

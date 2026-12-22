@@ -116,6 +116,7 @@ export type RelayCardAction =
     }
   | {
       kind: "toggle_relay";
+      target?: "on" | "off";
       eventId: string;
       messageId: string;
       chatId: string;

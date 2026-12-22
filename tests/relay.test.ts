@@ -3066,4 +3066,178 @@ describe("RelayEngine v2 Model C", () => {
     assert.equal(stateStore.findByConversationId(conv.conversationId)?.status, "idle");
     assert.equal(stateStore.findByConversationId(conv.conversationId)?.activeBackgroundTaskCount, 0);
   });
+
+  it("v2.7.3: toggle_relay resolves immediately with updated directory card even when live-card patches are slow, is idempotent on double-click, and aborts stale sweeps on rapid ON->OFF->ON", async () => {
+    const envDir = join(rootDir, "v273-toggle-instant");
+    await mkdir(envDir, { recursive: true });
+
+    const convs: AgyConversation[] = Array.from({ length: 8 }, (_, idx) => ({
+      conversationId: `conv-v273-${idx + 1}`,
+      title: `Pinned Task ${idx + 1}`,
+      running: false,
+      updateTime: "2026-12-22T10:00:00Z",
+      pinned: true,
+      archived: false,
+    }));
+
+    const agyClient: AgyClient = {
+      listConversations: async () => convs,
+      listPinnedConversations: async () => convs,
+      getConversation: async id => convs.find(c => c.conversationId === id),
+      createConversation: async () => {
+        throw new Error("not used");
+      },
+      sendUserMessage: async () => {},
+    };
+
+    const fake = createFakeGateway();
+    const config = {
+      ...loadConfigSync(envDir),
+      appId: "cli_test001",
+      appSecret: "secret_test",
+      domain: "feishu" as const,
+      allowedOpenIds: ["ou_owner1"],
+      relayChatId: "oc_p2p273",
+    };
+    const stateStore = new StateStore(config.statePath);
+    const engine = new RelayEngine({
+      config,
+      stateStore,
+      gateway: fake.gateway,
+      agyClient,
+      dataDir,
+      callbackTimeoutMs: 250,
+      log: () => {},
+    });
+
+    // Seed initial live cards & directory card, then turn OFF via handback().
+    await engine.handover();
+    const dirId = stateStore.getDirectoryCard()!.messageId;
+    const liveCardIds = convs.map(c => stateStore.findByConversationId(c.conversationId)!.threadRootId);
+    assert.equal(liveCardIds.length, 8);
+    await engine.handback();
+    assert.equal(stateStore.isActive(), false);
+    fake.patchedCards.length = 0;
+
+    // 1. Slow live-card patchCard (500ms each) MUST NOT block toggle_relay callback (deadline = 250ms).
+    let activePatchConcurrency = 0;
+    let maxPatchConcurrency = 0;
+    fake.setPatchCardHook(async () => {
+      activePatchConcurrency++;
+      maxPatchConcurrency = Math.max(maxPatchConcurrency, activePatchConcurrency);
+      await new Promise(resolve => setTimeout(resolve, 120));
+      activePatchConcurrency--;
+    });
+
+    const t0 = Date.now();
+    const click1 = await engine.handleCardAction({
+      kind: "toggle_relay",
+      target: "on",
+      eventId: "evt_v273_on_1",
+      messageId: dirId,
+      chatId: "oc_p2p273",
+      openId: "ou_owner1",
+    });
+    const elapsedMs = Date.now() - t0;
+
+    assert.ok(elapsedMs < 200, `Expected instant toggle_relay response (<200ms), took ${elapsedMs}ms`);
+    assert.equal(stateStore.isActive(), true);
+    assert.equal(click1.toast?.content, "已开启全局交接");
+    assert.equal((click1.card as { header: { template: string } }).header.template, "green");
+    assert.match(JSON.stringify(click1.card), /"target":"off"/);
+
+    // 2. Rapid double-click with target: "on" while sweep #1 is still in flight MUST stay ON and NEVER grey out cards!
+    const click2 = await engine.handleCardAction({
+      kind: "toggle_relay",
+      target: "on",
+      eventId: "evt_v273_on_2",
+      messageId: dirId,
+      chatId: "oc_p2p273",
+      openId: "ou_owner1",
+    });
+    assert.equal(stateStore.isActive(), true);
+    assert.equal(click2.toast?.content, "交接已开启");
+    assert.equal((click2.card as { header: { template: string } }).header.template, "green");
+
+    await engine.waitForIdle();
+    assert.equal(stateStore.isActive(), true);
+    assert.ok(maxPatchConcurrency >= 2 && maxPatchConcurrency <= 4, `Expected bounded concurrency 2..4, got ${maxPatchConcurrency}`);
+    for (const liveId of liveCardIds) {
+      const last = fake.lastPatched(liveId);
+      assert.ok(last, `Expected live card ${liveId} to be patched in background`);
+      assert.equal((last.card as { header: { template: string } }).header.template, "green");
+    }
+    assert.equal(
+      fake.patchedCards.some(p => (p.card as { header?: { template?: string } }).header?.template === "grey"),
+      false,
+      "Double-clicking ON must never grey out any live card",
+    );
+
+    // 3. Rapid ON -> OFF -> ON aborts the stale OFF sweep via generation guard; final state & all live cards stay green!
+    fake.patchedCards.length = 0;
+    const offClick = await engine.handleCardAction({
+      kind: "toggle_relay",
+      target: "off",
+      eventId: "evt_v273_flip_off",
+      messageId: dirId,
+      chatId: "oc_p2p273",
+      openId: "ou_owner1",
+    });
+    assert.equal(stateStore.isActive(), false);
+    assert.equal(offClick.toast?.content, "已关闭交接（桌面端控制中）");
+    assert.equal((offClick.card as { header: { template: string } }).header.template, "grey");
+    assert.match(JSON.stringify(offClick.card), /"target":"on"/);
+
+    // Immediately click ON again before OFF sweep can finish all 8 cards.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const onAgainClick = await engine.handleCardAction({
+      kind: "toggle_relay",
+      target: "on",
+      eventId: "evt_v273_flip_on_again",
+      messageId: dirId,
+      chatId: "oc_p2p273",
+      openId: "ou_owner1",
+    });
+    assert.equal(stateStore.isActive(), true);
+    assert.equal(onAgainClick.toast?.content, "已开启全局交接");
+    assert.equal((onAgainClick.card as { header: { template: string } }).header.template, "green");
+
+    await engine.waitForIdle();
+    assert.equal(stateStore.isActive(), true);
+    const greyPatchesDuringAbort = fake.patchedCards.filter(
+      p => (p.card as { header?: { template?: string } }).header?.template === "grey",
+    );
+    assert.ok(
+      greyPatchesDuringAbort.length < liveCardIds.length,
+      `Expected stale OFF sweep to abort early (<${liveCardIds.length} grey patches), got ${greyPatchesDuringAbort.length}`,
+    );
+    for (const liveId of liveCardIds) {
+      const last = fake.lastPatched(liveId);
+      assert.ok(last, `Expected live card ${liveId} to finish patched green`);
+      assert.equal((last.card as { header: { template: string } }).header.template, "green");
+    }
+
+    // 4. Idempotent repeat OFF click when already OFF returns "交接已关闭（桌面端控制中）" and stays OFF.
+    await engine.handleCardAction({
+      kind: "toggle_relay",
+      target: "off",
+      eventId: "evt_v273_off_final_1",
+      messageId: dirId,
+      chatId: "oc_p2p273",
+      openId: "ou_owner1",
+    });
+    await engine.waitForIdle();
+    const repeatOff = await engine.handleCardAction({
+      kind: "toggle_relay",
+      target: "off",
+      eventId: "evt_v273_off_final_2",
+      messageId: dirId,
+      chatId: "oc_p2p273",
+      openId: "ou_owner1",
+    });
+    assert.equal(stateStore.isActive(), false);
+    assert.equal(repeatOff.toast?.content, "交接已关闭（桌面端控制中）");
+    assert.equal((repeatOff.card as { header: { template: string } }).header.template, "grey");
+    await engine.waitForIdle();
+  });
 });

@@ -653,4 +653,44 @@ describe("Feishu Schema 2.0 cards", () => {
     };
     assert.equal(quoteOnly.config.summary.content, "💻 你在桌面端: Only quoted text here");
   });
+
+  it("v2.7.3 buildDirectoryCard emits explicit idempotent target: 'on' when inactive and target: 'off' when active", () => {
+    type DirectoryButton = {
+      tag: string;
+      text?: { content: string };
+      behaviors?: Array<{ value?: { kind?: string; action?: string; target?: string } }>;
+    };
+    const extractToggleButton = (card: Record<string, unknown>) => {
+      const elements = (card as { body: { elements: DirectoryButton[] } }).body.elements;
+      return elements.find(el => el.tag === "button" && el.behaviors?.[0]?.value?.action === "toggle_relay");
+    };
+
+    const inactiveCard = buildDirectoryCard({
+      active: false,
+      conversations: [],
+      mappings: {},
+    });
+    const onBtn = extractToggleButton(inactiveCard);
+    assert.ok(onBtn);
+    assert.equal(onBtn.text?.content, "▶ 开启交接");
+    assert.deepEqual(onBtn.behaviors?.[0]?.value, {
+      kind: "agy_relay",
+      action: "toggle_relay",
+      target: "on",
+    });
+
+    const activeCard = buildDirectoryCard({
+      active: true,
+      conversations: [],
+      mappings: {},
+    });
+    const offBtn = extractToggleButton(activeCard);
+    assert.ok(offBtn);
+    assert.equal(offBtn.text?.content, "⏸ 关闭交接");
+    assert.deepEqual(offBtn.behaviors?.[0]?.value, {
+      kind: "agy_relay",
+      action: "toggle_relay",
+      target: "off",
+    });
+  });
 });
