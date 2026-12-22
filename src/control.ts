@@ -78,7 +78,7 @@ export function loadRuntimeInfoSync(runtimePath: string): RuntimeInfo | undefine
         token: parsed.token,
         pid: parsed.pid,
         startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
-        version: typeof parsed.version === "string" ? parsed.version : "2.7.1",
+        version: typeof parsed.version === "string" ? parsed.version : "2.7.2",
       };
     }
   } catch {

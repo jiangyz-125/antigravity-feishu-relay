@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.7.2]
+
+### Added
+- **Desktop `@[Quote]` & Mention Rendering**: Parses desktop mentions (`@[Quote]`, `@[/path/file.md:L1]` text blocks, and `@[/path/file.ext]` files) from `<ADDITIONAL_METADATA>` and renders them in Feishu as clean Markdown blockquotes (`> ...`, `> 📄 \`file:L1\`：...`) or inline file badges (`📎 \`file.ext\``) with adaptive per-quote length limits (110 / 60 / 40 chars), fence/heading cleanup, and a safe fallback when metadata is absent.
+- **Expanded Quote Character Budget**: Raises the desktop user message cap from 800 to 1,600 chars when quotes are expanded so multi-quote interleaved replies preserve the user's own prose, while keeping loopback deduplication fingerprints anchored to raw `<USER_REQUEST>` text.
+
+### Fixed
+- Stripped Markdown blockquote lines from `buildDesktopUserCard()` notification summaries (`config.summary`) so mobile push previews highlight the user's own reply instead of quoted context, falling back to full text for quote-only messages.
+
+---
+
 ## [2.7.1]
 
 ### Added

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { open, readFile, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 
 export const MAX_DESKTOP_USER_CHARS = 800;
+export const MAX_DESKTOP_USER_CHARS_WITH_QUOTES = 1600;
 export const MAX_DESKTOP_USER_IMAGES = 4;
 export const DESKTOP_USER_TRUNCATION_SUFFIX = "…（完整内容见桌面端）";
 export const DEFAULT_MAX_FULL_ROUNDS = 5;
@@ -242,13 +243,190 @@ function extractUploadedImagePathsFromMetadata(metadataBlocks: string[]): string
   return results;
 }
 
+interface ParsedDesktopMention {
+  token: string;
+  kind: string;
+  body: string;
+}
+
+const MENTION_SECTION_HEADER_RE =
+  /The user has mentioned some items in the form @\[ITEM\]\.[^\n]*\n+/i;
+const MENTION_ITEM_HEADER_RE = /^(@\[[^\]]+\]|\/[^\s]+) is a \[([^\]]+)\]:[ \t]*$/gm;
+const MENTION_UPLOADED_IMAGES_BOUNDARY_RE = /\n[ \t]*\nThe user has uploaded \d+ image\(s\):[\s\S]*$/i;
+const USER_MENTION_TOKEN_RE = /@\[([^\]]+)\]/g;
+const QUOTE_FALLBACK_TEXT = "_（引用内容）_";
+
+function parseDesktopMentionsFromMetadata(metadataBlocks: string[]): Map<string, ParsedDesktopMention[]> {
+  const mentionsByToken = new Map<string, ParsedDesktopMention[]>();
+
+  for (const block of metadataBlocks) {
+    const inner = block
+      .replace(/^<ADDITIONAL_METADATA>/i, "")
+      .replace(/<\/ADDITIONAL_METADATA>$/i, "")
+      .replace(/\r\n/g, "\n");
+    const sectionMatch = MENTION_SECTION_HEADER_RE.exec(inner);
+    if (!sectionMatch) continue;
+
+    const section = inner.slice(sectionMatch.index + sectionMatch[0].length);
+    const headers = [...section.matchAll(MENTION_ITEM_HEADER_RE)];
+    for (let i = 0; i < headers.length; i++) {
+      const header = headers[i];
+      const token = header[1];
+      const kind = (header[2] ?? "").trim();
+      const bodyStart = (header.index ?? 0) + header[0].length;
+      const bodyEnd = i + 1 < headers.length ? (headers[i + 1].index ?? section.length) : section.length;
+      // Non-@[...] headers (e.g. /cmd Slash Command) still delimit preceding quotes,
+      // but are not expanded in user text.
+      if (!token.startsWith("@[")) continue;
+
+      const rawBody = section
+        .slice(bodyStart, bodyEnd)
+        .replace(/^\n/, "")
+        .replace(MENTION_UPLOADED_IMAGES_BOUNDARY_RE, "")
+        .trim();
+
+      const queue = mentionsByToken.get(token);
+      if (queue) queue.push({ token, kind, body: rawBody });
+      else mentionsByToken.set(token, [{ token, kind, body: rawBody }]);
+    }
+  }
+
+  return mentionsByToken;
+}
+
+function compactQuoteText(rawBody: string, maxChars: number): string {
+  const lines = rawBody
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !/^(`{3,}|~{3,})/.test(line));
+
+  const withoutFenceLabels = lines.length > 1 ? lines.filter(line => !/^text$/i.test(line)) : lines;
+  const effectiveLines = withoutFenceLabels.length > 0 ? withoutFenceLabels : lines;
+
+  const compacted = effectiveLines
+    .map(line => line.replace(/^(?:>+[ \t]*|#{1,6}(?:[ \t]+|$))+/, "").replace(/`{3,}/g, "").trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/gu, " ")
+    .trim();
+
+  if (!compacted) return "";
+  const chars = Array.from(compacted);
+  if (chars.length <= maxChars) return compacted;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("").trimEnd()}…`;
+}
+
+function formatMentionBasename(pathSpec: string): string {
+  return posix.basename(pathSpec).replace(/`/g, "'").trim() || "file";
+}
+
+function expandDesktopMentions(
+  rawUserText: string,
+  metadataBlocks: string[],
+): { text: string; hasExpandedQuotes: boolean } {
+  if (!rawUserText.includes("@[")) {
+    return { text: rawUserText, hasExpandedQuotes: false };
+  }
+
+  const mentionsByToken = parseDesktopMentionsFromMetadata(metadataBlocks);
+  const matches = [...rawUserText.matchAll(USER_MENTION_TOKEN_RE)];
+  if (matches.length === 0) {
+    return { text: rawUserText, hasExpandedQuotes: false };
+  }
+
+  const resolved: Array<{
+    start: number;
+    end: number;
+    rawToken: string;
+    inner: string;
+    item?: ParsedDesktopMention;
+    renderKind: "quote" | "path_quote" | "file" | "literal";
+  }> = [];
+  let quoteCount = 0;
+
+  for (const match of matches) {
+    const rawToken = match[0];
+    const inner = (match[1] ?? "").trim();
+    const start = match.index ?? 0;
+    const end = start + rawToken.length;
+    const item = mentionsByToken.get(rawToken)?.shift();
+
+    let renderKind: "quote" | "path_quote" | "file" | "literal" = "literal";
+    if (inner === "Quote") {
+      renderKind = "quote";
+      quoteCount++;
+    } else if (item?.kind.toLowerCase() === "text block") {
+      renderKind = inner.startsWith("/") ? "path_quote" : "quote";
+      quoteCount++;
+    } else if (item?.kind.toLowerCase() === "file") {
+      renderKind = "file";
+    } else if (inner.startsWith("/")) {
+      if (/:L\d+(?:-L?\d+)?$/i.test(inner)) {
+        renderKind = "path_quote";
+        quoteCount++;
+      } else {
+        renderKind = "file";
+      }
+    }
+
+    resolved.push({ start, end, rawToken, inner, item, renderKind });
+  }
+
+  const quoteMaxChars = quoteCount <= 2 ? 110 : quoteCount <= 5 ? 60 : 40;
+  let out = "";
+  let cursor = 0;
+  let hasExpandedQuotes = false;
+
+  for (const entry of resolved) {
+    let prefix = rawUserText.slice(cursor, entry.start);
+    cursor = entry.end;
+
+    if (entry.renderKind === "literal") {
+      out += prefix + entry.rawToken;
+      continue;
+    }
+
+    if (entry.renderKind === "file") {
+      const target = entry.item?.body && entry.item.body.startsWith("/") ? entry.item.body : entry.inner;
+      out += `${prefix}📎 \`${formatMentionBasename(target)}\``;
+      continue;
+    }
+
+    hasExpandedQuotes = true;
+    const compact = entry.item?.body ? compactQuoteText(entry.item.body, quoteMaxChars) : "";
+    const blockLine =
+      entry.renderKind === "path_quote"
+        ? `> 📄 \`${formatMentionBasename(entry.inner)}\`：${compact || QUOTE_FALLBACK_TEXT}`
+        : `> ${compact || QUOTE_FALLBACK_TEXT}`;
+
+    prefix = prefix.replace(/[ \t]+$/, "");
+    out = out.replace(/[ \t]+$/, "");
+    out += prefix;
+    out = out.replace(/[ \t]+$/, "");
+    out += `\n\n${blockLine}\n\n`;
+    while (cursor < rawUserText.length && (rawUserText[cursor] === " " || rawUserText[cursor] === "\t")) {
+      cursor++;
+    }
+  }
+
+  out += rawUserText.slice(cursor);
+  const normalized = out.replace(/\n{3,}/g, "\n\n").trim();
+  return { text: normalized, hasExpandedQuotes };
+}
+
 export function cleanDesktopUserInput(raw: string): {
   text: string;
   fullText: string;
   hasImage: boolean;
   imagePaths: string[];
 } {
-  const metadataBlocks = raw.match(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi) ?? [];
+  const metadataBlocks: string[] = raw.match(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi) ?? [];
+  if (metadataBlocks.length === 0) {
+    const unclosedMeta = raw.match(/<ADDITIONAL_METADATA>[\s\S]*$/i);
+    if (unclosedMeta) metadataBlocks.push(unclosedMeta[0]);
+  }
   const imagePaths = extractUploadedImagePathsFromMetadata(metadataBlocks);
   const hasImage =
     imagePaths.length > 0 ||
@@ -269,18 +447,22 @@ export function cleanDesktopUserInput(raw: string): {
         /The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n*/gi,
         "",
       )
-      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, "")
       .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "")
       .replace(/<\/?USER_REQUEST>/gi, "");
   }
 
+  // Keep fullText based on raw <USER_REQUEST> (pre-quote-expansion) so Feishu loopback
+  // fingerprint dedup remains 100% deterministic.
   const fullText = extracted
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, "")
     .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  const text = truncateDesktopUserInput(fullText, MAX_DESKTOP_USER_CHARS);
+  const expanded = expandDesktopMentions(fullText, metadataBlocks);
+  const maxChars = expanded.hasExpandedQuotes ? MAX_DESKTOP_USER_CHARS_WITH_QUOTES : MAX_DESKTOP_USER_CHARS;
+  const text = truncateDesktopUserInput(expanded.text, maxChars);
   return { text, fullText, hasImage, imagePaths };
 }
 

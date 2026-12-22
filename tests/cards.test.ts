@@ -627,4 +627,30 @@ describe("Feishu Schema 2.0 cards", () => {
     assert.notEqual(h1, computeLiveCardFingerprint({ ...baseInput, updatedAt: "2026-12-18T10:16:05Z" }));
     assert.notEqual(h1, computeLiveCardFingerprint({ ...baseInput, pinned: false }));
   });
+
+  it("v2.7.2 buildDesktopUserCard skips Markdown blockquote lines in config.summary and falls back for quote-only prompts", () => {
+    const withQuote = buildDesktopUserCard(
+      "> Old quoted paragraph that should not fill mobile push preview\n\nPlease rewrite this in plain language.",
+    ) as {
+      config: { summary: { content: string } };
+      body: { elements: Array<{ tag: string; content?: string }> };
+    };
+    assert.equal(
+      withQuote.config.summary.content,
+      "💻 你在桌面端: Please rewrite this in plain language.",
+    );
+    assert.match(withQuote.body.elements[1].content ?? "", /^> Old quoted paragraph/);
+
+    const multiQuote = buildDesktopUserCard(
+      "> First quoted note\n\nFirst reply\n\n> Second quoted note\n\nSecond reply",
+    ) as {
+      config: { summary: { content: string } };
+    };
+    assert.equal(multiQuote.config.summary.content, "💻 你在桌面端: First reply Second reply");
+
+    const quoteOnly = buildDesktopUserCard("> Only quoted text here") as {
+      config: { summary: { content: string } };
+    };
+    assert.equal(quoteOnly.config.summary.content, "💻 你在桌面端: Only quoted text here");
+  });
 });

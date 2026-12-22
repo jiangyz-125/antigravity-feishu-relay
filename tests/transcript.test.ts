@@ -669,4 +669,248 @@ describe("transcript parser", () => {
     assert.equal(await countActiveBackgroundTasks(timerTranscript, { nowMs }), 0);
     assert.equal(await countActiveBackgroundTasks(timerTranscript, { nowMs: Date.parse(tenMinAgo) + 60_000 }), 1);
   });
+
+  it("v2.7.2 expands @[Quote], file/path mentions, boundaries, adaptive limits, fallback, and keeps raw fingerprint", () => {
+    const mentionHeader =
+      "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:";
+
+    // 1. Single @[Quote] with code fences, standalone 'text' fence label, and leading # / > markers.
+    const singleRaw = [
+      "<USER_REQUEST>",
+      "@[Quote] Can you rewrite this in plainer language?",
+      "</USER_REQUEST>",
+      "<ADDITIONAL_METADATA>",
+      "The current local time is: 2026-12-22T10:00:00+08:00.",
+      "",
+      mentionHeader,
+      "",
+      "@[Quote] is a [Text Block]:",
+      "### Summary",
+      "```ts",
+      "text",
+      "> First quoted detail",
+      "Second quoted detail",
+      "```",
+      "</ADDITIONAL_METADATA>",
+    ].join("\n");
+
+    const single = cleanDesktopUserInput(singleRaw);
+    assert.equal(single.text, "> Summary First quoted detail Second quoted detail\n\nCan you rewrite this in plainer language?");
+    assert.equal(single.text.includes("@[Quote]"), false);
+    // Fingerprint stays anchored to raw <USER_REQUEST> (pre-quote-expansion).
+    assert.equal(
+      computeUserTextFingerprint(single.fullText),
+      computeUserTextFingerprint("@[Quote] Can you rewrite this in plainer language?"),
+    );
+
+    // 2. Adaptive length limits: 2 quotes (110 chars), 4 quotes (60 chars), 7 quotes (40 chars).
+    const makeMultiQuotes = (count: number) => {
+      const userParts: string[] = [];
+      const metaParts: string[] = [];
+      for (let i = 1; i <= count; i++) {
+        userParts.push(`@[Quote] Comment ${i} about item ${i}.`);
+        metaParts.push(`@[Quote] is a [Text Block]:\nQuote${i}_` + "A".repeat(140));
+      }
+      const raw = [
+        `<USER_REQUEST>${userParts.join(" ")}</USER_REQUEST>`,
+        `<ADDITIONAL_METADATA>${mentionHeader}\n\n${metaParts.join("\n\n")}</ADDITIONAL_METADATA>`,
+      ].join("\n");
+      return cleanDesktopUserInput(raw);
+    };
+
+    const twoQuotes = makeMultiQuotes(2);
+    const twoQuoteLines = twoQuotes.text.split("\n").filter(l => l.startsWith("> "));
+    assert.equal(twoQuoteLines.length, 2);
+    for (const line of twoQuoteLines) {
+      const body = line.slice(2);
+      assert.equal(Array.from(body).length, 110);
+      assert.ok(body.endsWith("…"));
+    }
+
+    const fourQuotes = makeMultiQuotes(4);
+    const fourQuoteLines = fourQuotes.text.split("\n").filter(l => l.startsWith("> "));
+    assert.equal(fourQuoteLines.length, 4);
+    for (const line of fourQuoteLines) {
+      const body = line.slice(2);
+      assert.equal(Array.from(body).length, 60);
+      assert.ok(body.endsWith("…"));
+    }
+
+    const sevenQuotes = makeMultiQuotes(7);
+    const sevenQuoteLines = sevenQuotes.text.split("\n").filter(l => l.startsWith("> "));
+    assert.equal(sevenQuoteLines.length, 7);
+    for (const line of sevenQuoteLines) {
+      const body = line.slice(2);
+      assert.equal(Array.from(body).length, 40);
+      assert.ok(body.endsWith("…"));
+    }
+    assert.equal(sevenQuotes.text.includes("@[Quote]"), false);
+
+    // 3. Expanded quotes get a 1600-char budget so user prose survives past 800 chars.
+    const longProse = "My detailed follow-up note. ".repeat(35).trim(); // ~980 chars
+    const longWithQuote = cleanDesktopUserInput(
+      [
+        `<USER_REQUEST>@[Quote] ${longProse}</USER_REQUEST>`,
+        `<ADDITIONAL_METADATA>${mentionHeader}\n\n@[Quote] is a [Text Block]:\nShort ref</ADDITIONAL_METADATA>`,
+      ].join("\n"),
+    );
+    assert.ok(Array.from(longWithQuote.text).length > 800);
+    assert.ok(Array.from(longWithQuote.text).length <= 1600);
+    assert.ok(longWithQuote.text.includes("My detailed follow-up note."));
+    assert.equal(longWithQuote.text.endsWith("…（完整内容见桌面端）"), false);
+
+    // 4. Adjacent @[Quote] @[Quote] and mid-sentence @[Quote] normalize cleanly without triple newlines.
+    const adjAndMid = cleanDesktopUserInput(
+      [
+        "<USER_REQUEST>@[Quote] @[Quote] Regarding @[Quote] let us keep it simple.</USER_REQUEST>",
+        `<ADDITIONAL_METADATA>${mentionHeader}\n\n@[Quote] is a [Text Block]:\nAlpha\n\n@[Quote] is a [Text Block]:\nBeta\n\n@[Quote] is a [Text Block]:\nGamma</ADDITIONAL_METADATA>`,
+      ].join("\n"),
+    );
+    assert.equal(adjAndMid.text, "> Alpha\n\n> Beta\n\nRegarding\n\n> Gamma\n\nlet us keep it simple.");
+    assert.equal(adjAndMid.text.includes("\n\n\n"), false);
+
+    // 5. @[Quote] + uploaded images boundary: image path never bleeds into quote AND imagePaths still extract.
+    const quoteAndImg = cleanDesktopUserInput(
+      [
+        "<USER_REQUEST>@[Quote] Please check the attached screenshot too.</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        mentionHeader,
+        "",
+        "@[Quote] is a [Text Block]:",
+        "Quoted rollout step description.",
+        "",
+        "The user has uploaded 1 image(s):",
+        "- /tmp/demo-brain/.user_uploaded/capture_01.png",
+        "You can embed this image in an artifact if needed.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    );
+    assert.equal(
+      quoteAndImg.text,
+      "> Quoted rollout step description.\n\nPlease check the attached screenshot too.",
+    );
+    assert.equal(quoteAndImg.text.includes("capture_01.png"), false);
+    assert.equal(quoteAndImg.text.includes("The user has uploaded"), false);
+    assert.equal(quoteAndImg.hasImage, true);
+    assert.deepEqual(quoteAndImg.imagePaths, ["/tmp/demo-brain/.user_uploaded/capture_01.png"]);
+
+    // 6. @[Quote] + /cmd Slash Command boundary: slash command body never bleeds into preceding quote.
+    const quoteAndSlash = cleanDesktopUserInput(
+      [
+        "<USER_REQUEST>@[Quote] /review please check this</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        mentionHeader,
+        "",
+        "@[Quote] is a [Text Block]:",
+        "Only this quoted line should appear.",
+        "",
+        "/review is a [Slash Command]:",
+        "Internal slash command instructions that must NOT bleed into the quote.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    );
+    assert.equal(quoteAndSlash.text, "> Only this quoted line should appear.\n\n/review please check this");
+    assert.equal(quoteAndSlash.text.includes("Internal slash command"), false);
+
+    // 7. @[/tmp/demo/guide.md:L1] (Text Block, repeated) and @[/tmp/demo/spec.pdf] (File) hide full paths.
+    const pathMentions = cleanDesktopUserInput(
+      [
+        "<USER_REQUEST>@[/tmp/demo/guide.md:L1] First note @[/tmp/demo/guide.md:L1] Second note using @[/tmp/demo/spec.pdf] please.</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        mentionHeader,
+        "",
+        "@[/tmp/demo/guide.md:L1] is a [Text Block]:",
+        "Section one excerpt",
+        "",
+        "@[/tmp/demo/guide.md:L1] is a [Text Block]:",
+        "Section two excerpt",
+        "",
+        "@[/tmp/demo/spec.pdf] is a [File]:",
+        "/tmp/demo/spec.pdf",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    );
+    assert.equal(
+      pathMentions.text,
+      "> 📄 `guide.md:L1`：Section one excerpt\n\nFirst note\n\n> 📄 `guide.md:L1`：Section two excerpt\n\nSecond note using 📎 `spec.pdf` please.",
+    );
+    assert.equal(pathMentions.text.includes("/tmp/demo/"), false);
+
+    // 8. Missing metadata fallback never leaks raw @[Quote].
+    const missingMeta = cleanDesktopUserInput("<USER_REQUEST>@[Quote] What do you think?</USER_REQUEST>");
+    assert.equal(missingMeta.text, "> _（引用内容）_\n\nWhat do you think?");
+    assert.equal(missingMeta.text.includes("@[Quote]"), false);
+  });
+
+  it("v2.7.2 extractSyncBatch resolves truncated USER_INPUT @[Quote] metadata from transcript_full.jsonl", async () => {
+    const logsDir = join(dir, "conv-v272-trunc-quote");
+    await mkdir(logsDir, { recursive: true });
+    const transcriptPath = join(logsDir, "transcript.jsonl");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+
+    const mentionHeader =
+      "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:";
+    const fullUserContent = [
+      "<USER_REQUEST>@[Quote] Does this logic look right?</USER_REQUEST>",
+      "<ADDITIONAL_METADATA>",
+      "The current local time is: 2026-12-22T12:00:00+08:00.",
+      "",
+      mentionHeader,
+      "",
+      "@[Quote] is a [Text Block]:",
+      "Recovered full quote from transcript_full.jsonl!",
+      "</ADDITIONAL_METADATA>",
+    ].join("\n");
+
+    await writeFile(
+      transcriptPath,
+      `${[
+        JSON.stringify({
+          step_index: 10,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>@[Quote] Does this logic look right?</USER_REQUEST>\n<ADDITIONAL_METADATA>The user has mentioned...",
+          truncated_fields: ["content"],
+        }),
+        JSON.stringify({
+          step_index: 11,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          content: "Yes, it looks solid.",
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    await writeFile(
+      fullPath,
+      `${[
+        JSON.stringify({
+          step_index: 10,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          content: fullUserContent,
+        }),
+        JSON.stringify({
+          step_index: 11,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          content: "Yes, it looks solid.",
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const batch = await extractSyncBatch(transcriptPath, -1);
+    assert.equal(batch.entries.length, 2);
+    assert.equal(batch.entries[0].kind, "user");
+    assert.equal(
+      batch.entries[0].text,
+      "> Recovered full quote from transcript_full.jsonl!\n\nDoes this logic look right?",
+    );
+    assert.equal(batch.entries[0].text.includes("@[Quote]"), false);
+    assert.equal(
+      batch.entries[0].fingerprint,
+      computeUserTextFingerprint("@[Quote] Does this logic look right?"),
+    );
+  });
 });

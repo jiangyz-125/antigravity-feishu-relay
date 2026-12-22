@@ -229,7 +229,12 @@ export function buildDesktopUserCard(
     });
   }
 
-  const summaryBody = makePlainSummary(cleaned || (hasImage ? "附带图片" : "新消息"), 48);
+  const summarySource = cleaned
+    .split("\n")
+    .filter(line => !/^\s*>/.test(line))
+    .join("\n")
+    .trim();
+  const summaryBody = makePlainSummary(summarySource || cleaned || (hasImage ? "附带图片" : "新消息"), 48);
 
   return {
     schema: "2.0",

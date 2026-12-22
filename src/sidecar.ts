@@ -7,7 +7,7 @@ import { RelayEngine } from "./relay.js";
 import { StateStore } from "./state.js";
 import type { FeishuGateway } from "./types.js";
 
-const PLUGIN_VERSION = "2.7.1";
+const PLUGIN_VERSION = "2.7.2";
 const PERIODIC_SYNC_INTERVAL_MS = 30_000;
 
 function log(message: string): void {
