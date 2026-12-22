@@ -753,7 +753,7 @@ async function cmdReload(flags: Map<string, string | boolean>): Promise<void> {
 }
 
 function printHelp(): void {
-  let version = "2.7.0";
+  let version = "2.7.1";
   try {
     const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8")) as { version?: string };
     if (pkg.version) version = pkg.version;

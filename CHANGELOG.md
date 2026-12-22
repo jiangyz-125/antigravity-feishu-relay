@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.7.1]
+
+### Added
+- **Background Shell Task Status Detection**: Detects active background shell/command tasks from the last 256 KB of `transcript.jsonl` (cached by file size/mtime for sub-millisecond idle polls) so conversations waiting on background tasks accurately display `🔵 等后台任务` (or `🔵 等后台任务 (N)` / `🔵 等子任务 (N) · 后台 (M)`) instead of flipping prematurely to `🟢 空闲`.
+- **LS Restart & Stale-Task Guards**: Persists `lastLsAddress` and `lsSessionStartedAt` across Sidecar restarts to invalidate pre-restart tasks immediately when Antigravity Desktop restarts, while excluding stale zombie tasks (> 6 h old with inactive task logs), cancelled/killed tasks, expired timers, and server-restart barriers.
+
+### Fixed
+- Prevented `Stop` hooks from flipping live cards to `idle` or prematurely consuming `pendingMessageIds` while a background command task is still running.
+
+---
+
 ## [2.7.0]
 
 ### Changed

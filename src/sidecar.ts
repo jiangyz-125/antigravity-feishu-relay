@@ -7,7 +7,7 @@ import { RelayEngine } from "./relay.js";
 import { StateStore } from "./state.js";
 import type { FeishuGateway } from "./types.js";
 
-const PLUGIN_VERSION = "2.7.0";
+const PLUGIN_VERSION = "2.7.1";
 const PERIODIC_SYNC_INTERVAL_MS = 30_000;
 
 function log(message: string): void {
@@ -18,6 +18,12 @@ function log(message: string): void {
 async function main(): Promise<void> {
   const config = loadConfigSync();
   const stateStore = new StateStore(config.statePath);
+  const lsRecord = await stateStore.recordLsAddress(process.env.ANTIGRAVITY_LS_ADDRESS);
+  if (lsRecord.changed) {
+    log(
+      `Detected Antigravity LS restart (address=${process.env.ANTIGRAVITY_LS_ADDRESS}, sessionStartedAt=${lsRecord.lsSessionStartedAt}).`,
+    );
+  }
   const agyClient = createAgyClient();
 
   let gateway: FeishuGateway | undefined;

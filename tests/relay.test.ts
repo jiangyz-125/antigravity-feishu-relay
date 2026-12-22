@@ -2871,4 +2871,199 @@ describe("RelayEngine v2 Model C", () => {
     assert.equal(turn2Replies.length, 1);
     assert.equal(sdkCalls.length, 7, "Happy-path turn = 1 reply + 2 live patches + 4 zero-retry reactions (0 dir patches, 0 duplicate PreInvocation patches)");
   });
+
+  it("v2.7.1: parent IDLE with active background shell task stays 🔵 等后台任务 across Stop & periodic sync, preserves pendingMessageIds, and flips to idle on completion or LS restart", async () => {
+    const cfgDir = join(rootDir, "v271-bg-shell-task");
+    const fake = createFakeGateway();
+
+    const conv: AgyConversation = {
+      conversationId: "conv-bg-shell-1",
+      title: "CI Watcher Task",
+      running: false,
+      runState: "RUN_STATE_IDLE",
+      updateTime: new Date().toISOString(),
+      pinned: true,
+      archived: false,
+    };
+    let activeChildren = 0;
+    const agyClient: AgyClient = {
+      listConversations: async () => [{ ...conv }],
+      listPinnedConversations: async () => [{ ...conv }],
+      getConversation: async id => (id === conv.conversationId ? { ...conv } : undefined),
+      countActiveChildConversations: async parentId => (parentId === conv.conversationId ? activeChildren : 0),
+      createConversation: async () => ({ ...conv }),
+      sendUserMessage: async () => {},
+    };
+
+    const config = {
+      ...loadConfigSync(cfgDir),
+      appId: "cli_test001",
+      appSecret: "secret",
+      allowedOpenIds: ["ou_owner1"],
+      relayChatId: "oc_p2pbg271",
+    };
+    const stateStore = new StateStore(config.statePath);
+    await stateStore.recordLsAddress("localhost:50536");
+    const engine = new RelayEngine({
+      config,
+      stateStore,
+      gateway: fake.gateway,
+      agyClient,
+      dataDir,
+      log: () => {},
+    });
+
+    const recentTs = new Date(Date.now() - 60_000).toISOString();
+    const transcriptPath = await writeTranscript(conv.conversationId, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>Watch pipeline</USER_REQUEST>", created_at: recentTs },
+      {
+        step_index: 1,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: recentTs,
+        content: `Tool is running as a background task with task id: ${conv.conversationId}/task-101\nTask Description: python3 watch_ci.py`,
+      },
+      { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", content: "Started background watcher.", created_at: recentTs },
+    ]);
+
+    // 1. Handover detects active background task -> 🔵 等后台任务 (activeBackgroundTaskCount = 1).
+    await engine.handover();
+    const mapping1 = stateStore.findByConversationId(conv.conversationId)!;
+    assert.equal(mapping1.status, "running");
+    assert.equal(mapping1.activeBackgroundTaskCount, 1);
+    const liveCardId = mapping1.threadRootId;
+    const card1 = fake.sentCards.find(c => c.messageId === liveCardId)!.card as {
+      header: { template: string };
+      body: { elements: Array<{ content: string }> };
+    };
+    assert.equal(card1.header.template, "blue");
+    assert.match(card1.body.elements[0].content, /🔵 等后台任务(?! \()/);
+
+    // 2. Stop hook (even with fullyIdle: true & a new reply!) MUST keep status=running and NOT consume pendingMessageIds.
+    await stateStore.recordPendingMessage(conv.conversationId, "om_bg271pending");
+    await engine.handleStopHook({
+      conversationId: conv.conversationId,
+      fullyIdle: true,
+      transcriptPath,
+    });
+    await engine.waitForIdle();
+    const afterStop = stateStore.findByConversationId(conv.conversationId)!;
+    assert.equal(afterStop.status, "running");
+    assert.equal(afterStop.activeBackgroundTaskCount, 1);
+    assert.deepEqual(afterStop.pendingMessageIds, ["om_bg271pending"]);
+    assert.equal(fake.reactions.some(r => r.messageId === "om_bg271pending" && r.value === "DONE"), false);
+
+    // 3. Periodic sync keeps it running with 0 redundant card patches.
+    const patchesBeforeSteady = fake.patchedCards.length;
+    const steadyTick = await engine.syncPinnedAndDirectoryIfChanged();
+    await engine.waitForIdle();
+    assert.equal(steadyTick.patchedCards, 0);
+    assert.equal(steadyTick.healedStuckCount, 0);
+    assert.equal(fake.patchedCards.length, patchesBeforeSteady);
+    assert.equal(stateStore.findByConversationId(conv.conversationId)?.status, "running");
+
+    // 4. Add a 2nd background task + 1 active subagent -> 🔵 等子任务 (1) · 后台 (2).
+    activeChildren = 1;
+    await writeTranscript(conv.conversationId, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>Watch pipeline</USER_REQUEST>", created_at: recentTs },
+      {
+        step_index: 1,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: recentTs,
+        content: `Tool is running as a background task with task id: ${conv.conversationId}/task-101\nTask Description: python3 watch_ci.py`,
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: recentTs,
+        content: `Tool is running as a background task with task id: ${conv.conversationId}/task-102\nTask Description: python3 watch_logs.py`,
+      },
+    ]);
+    const combinedTick = await engine.syncPinnedAndDirectoryIfChanged();
+    await engine.waitForIdle();
+    assert.equal(combinedTick.patchedCards, 1);
+    const combinedCard = fake.lastPatched(liveCardId)!.card as {
+      header: { template: string };
+      body: { elements: Array<{ content: string }> };
+    };
+    assert.equal(combinedCard.header.template, "blue");
+    assert.match(combinedCard.body.elements[0].content, /🔵 等子任务 \(1\) · 后台 \(2\)/);
+
+    // 5. Subagent finishes, 2 background tasks remain -> 🔵 等后台任务 (2).
+    activeChildren = 0;
+    const twoBgTick = await engine.syncPinnedAndDirectoryIfChanged();
+    await engine.waitForIdle();
+    assert.equal(twoBgTick.patchedCards, 1);
+    const twoBgCard = fake.lastPatched(liveCardId)!.card as {
+      body: { elements: Array<{ content: string }> };
+    };
+    assert.match(twoBgCard.body.elements[0].content, /🔵 等后台任务 \(2\)/);
+
+    // 6. Both background tasks finish -> periodic sync flips cleanly to 🟢 空闲 and consumes pendingMessageIds!
+    const doneTs = new Date().toISOString();
+    await writeTranscript(conv.conversationId, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>Watch pipeline</USER_REQUEST>", created_at: recentTs },
+      {
+        step_index: 1,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: recentTs,
+        content: `Tool is running as a background task with task id: ${conv.conversationId}/task-101\nTask Description: python3 watch_ci.py`,
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: recentTs,
+        content: `Tool is running as a background task with task id: ${conv.conversationId}/task-102\nTask Description: python3 watch_logs.py`,
+      },
+      {
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: doneTs,
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${conv.conversationId}/task-101 content=Task id "${conv.conversationId}/task-101" finished with result:\nOK`,
+      },
+      {
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: doneTs,
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${conv.conversationId}/task-102 content=Task id "${conv.conversationId}/task-102" finished with result:\nOK`,
+      },
+    ]);
+    const doneTick = await engine.syncPinnedAndDirectoryIfChanged();
+    await engine.waitForIdle();
+    assert.equal(doneTick.patchedCards, 1);
+    assert.equal(doneTick.healedStuckCount, 1);
+    const idleCard = fake.lastPatched(liveCardId)!.card as {
+      header: { template: string };
+      body: { elements: Array<{ content: string }> };
+    };
+    assert.equal(idleCard.header.template, "green");
+    assert.match(idleCard.body.elements[0].content, /🟢 空闲/);
+    assert.equal(stateStore.findByConversationId(conv.conversationId)?.status, "idle");
+    assert.equal(stateStore.findByConversationId(conv.conversationId)?.activeBackgroundTaskCount, 0);
+    assert.equal(stateStore.findByConversationId(conv.conversationId)?.pendingMessageIds, undefined);
+    assert.ok(fake.reactions.some(r => r.messageId === "om_bg271pending" && r.op === "add" && r.value === "DONE"));
+
+    // 7. LS port change immediately invalidates an unclosed pre-restart background task!
+    await writeTranscript(conv.conversationId, [
+      {
+        step_index: 5,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: recentTs,
+        content: `Tool is running as a background task with task id: ${conv.conversationId}/task-103\nTask Description: pre-restart job`,
+      },
+    ]);
+    await stateStore.recordLsAddress("localhost:59999", new Date().toISOString());
+    const postRestartTick = await engine.syncPinnedAndDirectoryIfChanged();
+    await engine.waitForIdle();
+    assert.equal(postRestartTick.patchedCards, 0);
+    assert.equal(stateStore.findByConversationId(conv.conversationId)?.status, "idle");
+    assert.equal(stateStore.findByConversationId(conv.conversationId)?.activeBackgroundTaskCount, 0);
+  });
 });

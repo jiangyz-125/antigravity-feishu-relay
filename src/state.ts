@@ -79,6 +79,12 @@ export function loadStateSync(statePath: string): RelayState {
               value.activeSubagentCount >= 0
                 ? value.activeSubagentCount
                 : undefined,
+            activeBackgroundTaskCount:
+              typeof value.activeBackgroundTaskCount === "number" &&
+              Number.isSafeInteger(value.activeBackgroundTaskCount) &&
+              value.activeBackgroundTaskCount >= 0
+                ? value.activeBackgroundTaskCount
+                : undefined,
             lastErrorDetail:
               typeof value.lastErrorDetail === "string" && value.lastErrorDetail.length > 0
                 ? value.lastErrorDetail
@@ -113,6 +119,14 @@ export function loadStateSync(statePath: string): RelayState {
         typeof parsed.directoryCardMessageId === "string" ? parsed.directoryCardMessageId : undefined,
       directoryCardChatId:
         typeof parsed.directoryCardChatId === "string" ? parsed.directoryCardChatId : undefined,
+      lastLsAddress:
+        typeof parsed.lastLsAddress === "string" && parsed.lastLsAddress.length > 0
+          ? parsed.lastLsAddress
+          : undefined,
+      lsSessionStartedAt:
+        typeof parsed.lsSessionStartedAt === "string" && parsed.lsSessionStartedAt.length > 0
+          ? parsed.lsSessionStartedAt
+          : undefined,
       mappings,
     };
   } catch {
@@ -149,6 +163,35 @@ export class StateStore {
 
   isActive(): boolean {
     return this.state.active;
+  }
+
+  getLsSessionStartedAt(): string | undefined {
+    return this.state.lsSessionStartedAt;
+  }
+
+  async recordLsAddress(
+    lsAddress?: string,
+    nowIso?: string,
+  ): Promise<{ changed: boolean; lsSessionStartedAt?: string }> {
+    const normalized = lsAddress?.trim();
+    if (!normalized) {
+      return { changed: false, lsSessionStartedAt: this.state.lsSessionStartedAt };
+    }
+    if (!this.state.lastLsAddress) {
+      this.state.lastLsAddress = normalized;
+      this.state.updatedAt = nowIso ?? new Date().toISOString();
+      await this.persist();
+      return { changed: false, lsSessionStartedAt: this.state.lsSessionStartedAt };
+    }
+    if (this.state.lastLsAddress === normalized) {
+      return { changed: false, lsSessionStartedAt: this.state.lsSessionStartedAt };
+    }
+    const startedAt = nowIso ?? new Date().toISOString();
+    this.state.lastLsAddress = normalized;
+    this.state.lsSessionStartedAt = startedAt;
+    this.state.updatedAt = startedAt;
+    await this.persist();
+    return { changed: true, lsSessionStartedAt: startedAt };
   }
 
   getDirectoryCard(): { chatId: string; messageId: string } | undefined {
@@ -229,6 +272,7 @@ export class StateStore {
       status: mapping.status ?? existing?.status,
       waitingForDependents: mapping.waitingForDependents ?? existing?.waitingForDependents,
       activeSubagentCount: mapping.activeSubagentCount ?? existing?.activeSubagentCount,
+      activeBackgroundTaskCount: mapping.activeBackgroundTaskCount ?? existing?.activeBackgroundTaskCount,
       lastErrorDetail: mapping.lastErrorDetail ?? existing?.lastErrorDetail,
       lastRenderedCardHash: mapping.lastRenderedCardHash ?? existing?.lastRenderedCardHash,
       modelName: mapping.modelName ?? existing?.modelName,
@@ -308,6 +352,7 @@ export class StateStore {
         | "status"
         | "waitingForDependents"
         | "activeSubagentCount"
+        | "activeBackgroundTaskCount"
         | "lastErrorDetail"
         | "lastRenderedCardHash"
         | "modelName"

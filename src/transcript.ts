@@ -11,9 +11,23 @@ export const DEFAULT_KEEP_RECENT_ROUNDS = 3;
 
 const INITIAL_TAIL_CHUNK_BYTES = 256 * 1024;
 const INITIAL_MODEL_CHUNK_BYTES = 64 * 1024;
+const BACKGROUND_TASK_TAIL_BYTES = 256 * 1024;
+const DEFAULT_MAX_STALE_TASK_MS = 6 * 60 * 60 * 1000;
+const TIMER_EXPIRY_GRACE_MS = 2 * 60 * 1000;
 const MAX_TAIL_CHUNK_BYTES = 4 * 1024 * 1024;
 const MODEL_CACHE_MAX_ENTRIES = 256;
+const BG_TASK_CACHE_MAX_ENTRIES = 256;
 const STEP_INDEX_RE = /"step_index"\s*:\s*(\d+)/;
+const BG_TASK_START_RE = /Tool is running as a background task with task id:\s*([^\s\n"']+)/;
+const BG_TASK_FINISHED_RE = /Task id "([^"]+)" finished with result:/g;
+const BG_TASK_TERMINATED_RE = /Task(?: id)? "([^"]+)" (?:cancelled|canceled|killed|stopped)\b/gi;
+const BG_TASK_KILLED_RE = /(?:Killed|Cancelled|Canceled) task(?: id)? "([^"]+)"/gi;
+const BG_TASK_STATUS_DONE_RE =
+  /Task:\s*([^\s\n]+)\r?\nStatus:\s*(?:DONE|FAILED|ERROR|CANCELLED|CANCELED|KILLED|STOPPED)\b/gi;
+const BG_TASK_SYSTEM_SENDER_RE = /\[Message\][^\n]*\bsender=([^\s\n]+)/g;
+const BG_TASK_TIMER_DESC_RE = /Task Description:\s*Timer:\s*([^\n,]+)/i;
+const BG_TASK_SAFE_SHORT_ID_RE = /^[A-Za-z0-9._-]+$/;
+const BG_TASK_NO_RUNNING_RE = /(?:^|\n)No background tasks are currently running\./;
 
 interface ModelCacheEntry {
   size: number;
@@ -21,10 +35,28 @@ interface ModelCacheEntry {
   model: string | undefined;
 }
 
+interface BackgroundTaskCandidate {
+  taskId: string;
+  createdAtMs?: number;
+  timerDurationMs?: number;
+}
+
+interface BackgroundTaskCacheEntry {
+  size: number;
+  mtimeMs: number;
+  candidates: BackgroundTaskCandidate[];
+}
+
 const latestModelCache = new Map<string, ModelCacheEntry>();
+const backgroundTaskCache = new Map<string, BackgroundTaskCacheEntry>();
 
 export function clearTranscriptModelCache(): void {
   latestModelCache.clear();
+  backgroundTaskCache.clear();
+}
+
+export function clearTranscriptBackgroundTaskCache(): void {
+  backgroundTaskCache.clear();
 }
 
 const MODEL_EFFORT_LABELS: Record<string, string> = {
@@ -78,6 +110,7 @@ interface RawTranscriptEntry {
   step_index?: unknown;
   source?: unknown;
   type?: unknown;
+  status?: unknown;
   content?: unknown;
   response?: unknown;
   text?: unknown;
@@ -321,6 +354,7 @@ async function forEachLineFromTail(
   filePath: string,
   visitor: (line: string) => boolean | void,
   initialChunkBytes = INITIAL_TAIL_CHUNK_BYTES,
+  maxBytesToRead?: number,
 ): Promise<boolean> {
   let fh: FileHandle | undefined;
   try {
@@ -329,14 +363,18 @@ async function forEachLineFromTail(
     if (st.size <= 0) return true;
 
     let cursor = st.size;
+    let totalRead = 0;
     let chunkSize = initialChunkBytes;
     let carry: Buffer = Buffer.alloc(0);
 
     while (cursor > 0) {
-      const readSize = Math.min(chunkSize, cursor);
+      const remaining = maxBytesToRead !== undefined ? maxBytesToRead - totalRead : cursor;
+      if (remaining <= 0) break;
+      const readSize = Math.min(chunkSize, cursor, remaining);
       const readStart = cursor - readSize;
       const buf = Buffer.allocUnsafe(readSize);
       const bytesRead = await readExact(fh, buf, readStart, readSize);
+      totalRead += bytesRead;
       const slice = bytesRead === readSize ? buf : buf.subarray(0, bytesRead);
       const window = carry.length > 0 ? Buffer.concat([slice, carry]) : slice;
 
@@ -981,6 +1019,232 @@ export async function extractLatestPlannerReply(transcriptPath: string): Promise
     ...(matched.model ? { model: matched.model } : {}),
     createdAt: matched.createdAt,
   };
+}
+
+export interface CountActiveBackgroundTasksOptions {
+  minCreatedAtMs?: number;
+  maxStaleMs?: number;
+  nowMs?: number;
+}
+
+function parseTimerDurationMs(spec: string): number | undefined {
+  let totalMs = 0;
+  let matched = false;
+  for (const m of spec.matchAll(/(\d+)\s*(h|m|s)\b/gi)) {
+    const value = Number(m[1]);
+    const unit = m[2].toLowerCase();
+    if (!Number.isFinite(value) || value < 0) continue;
+    matched = true;
+    if (unit === "h") totalMs += value * 3600_000;
+    else if (unit === "m") totalMs += value * 60_000;
+    else if (unit === "s") totalMs += value * 1000;
+  }
+  return matched && totalMs > 0 ? totalMs : undefined;
+}
+
+function getTaskLogPath(transcriptPath: string, taskId: string): string | undefined {
+  const slashIdx = taskId.lastIndexOf("/");
+  const shortId = slashIdx >= 0 ? taskId.slice(slashIdx + 1) : taskId;
+  if (!shortId || shortId === "." || shortId === ".." || !BG_TASK_SAFE_SHORT_ID_RE.test(shortId)) {
+    return undefined;
+  }
+  return join(dirname(dirname(transcriptPath)), "tasks", `${shortId}.log`);
+}
+
+function getCachedBackgroundTaskCandidates(
+  transcriptPath: string,
+  size: number,
+  mtimeMs: number,
+): BackgroundTaskCandidate[] | undefined {
+  const cached = backgroundTaskCache.get(transcriptPath);
+  if (!cached || cached.size !== size || cached.mtimeMs !== mtimeMs) {
+    return undefined;
+  }
+  backgroundTaskCache.delete(transcriptPath);
+  backgroundTaskCache.set(transcriptPath, cached);
+  return cached.candidates;
+}
+
+function setCachedBackgroundTaskCandidates(
+  transcriptPath: string,
+  size: number,
+  mtimeMs: number,
+  candidates: BackgroundTaskCandidate[],
+): void {
+  backgroundTaskCache.delete(transcriptPath);
+  backgroundTaskCache.set(transcriptPath, { size, mtimeMs, candidates });
+  if (backgroundTaskCache.size > BG_TASK_CACHE_MAX_ENTRIES) {
+    const oldestKey = backgroundTaskCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      backgroundTaskCache.delete(oldestKey);
+    }
+  }
+}
+
+export async function countActiveBackgroundTasks(
+  transcriptPath: string,
+  options: CountActiveBackgroundTasksOptions = {},
+): Promise<number> {
+  let fileStat;
+  try {
+    fileStat = await stat(transcriptPath);
+  } catch {
+    return 0;
+  }
+
+  let candidates = getCachedBackgroundTaskCandidates(transcriptPath, fileStat.size, fileStat.mtimeMs);
+  if (candidates === undefined) {
+    const closedTaskIds = new Set<string>();
+    const firedSenderTaskIds = new Set<string>();
+    const seenTaskIds = new Set<string>();
+    const collected: BackgroundTaskCandidate[] = [];
+
+    const ok = await forEachLineFromTail(
+      transcriptPath,
+      line => {
+        const isGeneric = line.includes('"GENERIC"');
+        const isSystem = line.includes('"SYSTEM_MESSAGE"');
+        if (!isGeneric && !isSystem) return;
+        if (
+          !line.includes("background task") &&
+          !line.includes("Task id") &&
+          !line.includes("Task ") &&
+          !line.includes("Task:") &&
+          !line.includes("task ") &&
+          !line.includes("/task-")
+        ) {
+          return;
+        }
+
+        let parsed: RawTranscriptEntry;
+        try {
+          parsed = JSON.parse(line) as RawTranscriptEntry;
+        } catch {
+          return;
+        }
+
+        if (parsed.type !== "GENERIC" && parsed.type !== "SYSTEM_MESSAGE") return;
+        const content = typeof parsed.content === "string" ? parsed.content : undefined;
+        if (!content) return;
+
+        // Global barriers: everything before a restart notice or an empty task list is dead.
+        if (
+          parsed.type === "SYSTEM_MESSAGE" &&
+          (content.includes("All your subagents and background tasks have been stopped") ||
+            content.includes("All your background tasks have been stopped"))
+        ) {
+          return false;
+        }
+        if (parsed.type === "GENERIC" && parsed.status !== "RUNNING" && BG_TASK_NO_RUNNING_RE.test(content)) {
+          return false;
+        }
+
+        // Collect task completions / kills / cancellations observed newer than any start.
+        for (const match of content.matchAll(BG_TASK_FINISHED_RE)) {
+          if (match[1]) closedTaskIds.add(match[1]);
+        }
+        for (const match of content.matchAll(BG_TASK_TERMINATED_RE)) {
+          if (match[1]) closedTaskIds.add(match[1]);
+        }
+        for (const match of content.matchAll(BG_TASK_KILLED_RE)) {
+          if (match[1]) closedTaskIds.add(match[1]);
+        }
+        for (const match of content.matchAll(BG_TASK_STATUS_DONE_RE)) {
+          if (match[1]) closedTaskIds.add(match[1]);
+        }
+
+        if (parsed.type === "SYSTEM_MESSAGE" && !/is still running/i.test(content)) {
+          for (const match of content.matchAll(BG_TASK_SYSTEM_SENDER_RE)) {
+            if (match[1]) firedSenderTaskIds.add(match[1]);
+          }
+        }
+
+        if (parsed.type === "GENERIC" && parsed.status === "RUNNING") {
+          const startMatch = BG_TASK_START_RE.exec(content);
+          if (!startMatch?.[1]) return;
+          const taskId = startMatch[1];
+          if (closedTaskIds.has(taskId) || seenTaskIds.has(taskId)) return;
+
+          const timerMatch = BG_TASK_TIMER_DESC_RE.exec(content);
+          if (timerMatch && firedSenderTaskIds.has(taskId)) {
+            return;
+          }
+
+          const createdAtMs =
+            typeof parsed.created_at === "string" ? Date.parse(parsed.created_at) : Number.NaN;
+          seenTaskIds.add(taskId);
+          collected.push({
+            taskId,
+            ...(Number.isFinite(createdAtMs) ? { createdAtMs } : {}),
+            ...(timerMatch?.[1] ? { timerDurationMs: parseTimerDurationMs(timerMatch[1]) } : {}),
+          });
+        }
+      },
+      BACKGROUND_TASK_TAIL_BYTES,
+      BACKGROUND_TASK_TAIL_BYTES,
+    );
+
+    if (!ok) return 0;
+    candidates = collected;
+    setCachedBackgroundTaskCandidates(transcriptPath, fileStat.size, fileStat.mtimeMs, candidates);
+  }
+
+  if (candidates.length === 0) return 0;
+
+  const minCreatedAtMs =
+    options.minCreatedAtMs !== undefined && Number.isFinite(options.minCreatedAtMs)
+      ? options.minCreatedAtMs
+      : undefined;
+  const maxStaleMs =
+    options.maxStaleMs !== undefined && Number.isFinite(options.maxStaleMs) && options.maxStaleMs > 0
+      ? options.maxStaleMs
+      : DEFAULT_MAX_STALE_TASK_MS;
+  const nowMs = options.nowMs !== undefined && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+
+  let activeCount = 0;
+  for (const candidate of candidates) {
+    if (
+      minCreatedAtMs !== undefined &&
+      candidate.createdAtMs !== undefined &&
+      candidate.createdAtMs < minCreatedAtMs
+    ) {
+      continue;
+    }
+
+    // One-shot timers past their scheduled duration + grace were either fired or silently cancelled.
+    if (
+      candidate.timerDurationMs !== undefined &&
+      candidate.createdAtMs !== undefined &&
+      nowMs - candidate.createdAtMs > candidate.timerDurationMs + TIMER_EXPIRY_GRACE_MS
+    ) {
+      continue;
+    }
+
+    const isOld = candidate.createdAtMs !== undefined && nowMs - candidate.createdAtMs > maxStaleMs;
+    if (isOld || candidate.createdAtMs === undefined) {
+      const logPath = getTaskLogPath(transcriptPath, candidate.taskId);
+      let logMtimeMs: number | undefined;
+      if (logPath) {
+        try {
+          const logStat = await stat(logPath);
+          logMtimeMs = logStat.mtimeMs;
+        } catch {
+          logMtimeMs = undefined;
+        }
+      }
+      if (isOld) {
+        if (logMtimeMs === undefined || nowMs - logMtimeMs > maxStaleMs) {
+          continue;
+        }
+      } else if (logMtimeMs !== undefined && nowMs - logMtimeMs > maxStaleMs) {
+        continue;
+      }
+    }
+
+    activeCount++;
+  }
+
+  return activeCount;
 }
 
 export function makeExcerpt(text: string, maxChars = 250): string {

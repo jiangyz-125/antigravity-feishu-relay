@@ -36,6 +36,7 @@ export interface ConversationMapping {
   status?: ConversationCardStatus;
   waitingForDependents?: boolean;
   activeSubagentCount?: number;
+  activeBackgroundTaskCount?: number;
   lastErrorDetail?: string;
   lastRenderedCardHash?: string;
   modelName?: string;
@@ -57,6 +58,8 @@ export interface RelayState {
   updatedAt: string;
   directoryCardMessageId?: string;
   directoryCardChatId?: string;
+  lastLsAddress?: string;
+  lsSessionStartedAt?: string;
   mappings: Record<string, ConversationMapping>;
 }
 

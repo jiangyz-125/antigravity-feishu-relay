@@ -22,6 +22,7 @@ import { hashLastUserInput } from "./hooks/common.js";
 import type { StateStore } from "./state.js";
 import {
   computeUserTextFingerprint,
+  countActiveBackgroundTasks,
   extractLatestModelName,
   extractLatestPlannerReply,
   extractSyncBatch,
@@ -137,6 +138,28 @@ function pickLatestIso(a?: string, b?: string): string {
     return ta >= tb ? a! : b!;
   }
   return a ?? b ?? new Date().toISOString();
+}
+
+function formatRunningDetail(
+  activeSubagentCount: number,
+  activeBackgroundTaskCount: number,
+  waitingForDependents: boolean,
+): string | undefined {
+  if (activeSubagentCount > 0 && activeBackgroundTaskCount > 0) {
+    return `等子任务 (${activeSubagentCount}) · 后台 (${activeBackgroundTaskCount})`;
+  }
+  if (activeSubagentCount > 0) {
+    return `等子任务 (${activeSubagentCount})`;
+  }
+  if (activeBackgroundTaskCount > 0) {
+    return activeBackgroundTaskCount === 1
+      ? "等后台任务"
+      : `等后台任务 (${activeBackgroundTaskCount})`;
+  }
+  if (waitingForDependents) {
+    return "等后台任务";
+  }
+  return undefined;
 }
 
 export class RelayEngine {
@@ -620,6 +643,7 @@ export class RelayEngine {
             status: "running",
             waitingForDependents: false,
             activeSubagentCount: 0,
+            activeBackgroundTaskCount: 0,
             lastErrorDetail: undefined,
             lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
             ...(initialModel ? { modelName: initialModel } : {}),
@@ -638,13 +662,17 @@ export class RelayEngine {
         const statusChanged = current.status !== "running";
         const userHashChanged = Boolean(incomingUserHash && current.lastSeenUserHash !== incomingUserHash);
         const modelChanged = Boolean(resolvedModel && resolvedModel !== current.modelName);
-        const waitingChanged = Boolean(current.waitingForDependents) || (current.activeSubagentCount ?? 0) > 0;
+        const waitingChanged =
+          Boolean(current.waitingForDependents) ||
+          (current.activeSubagentCount ?? 0) > 0 ||
+          (current.activeBackgroundTaskCount ?? 0) > 0;
         if (statusChanged || userHashChanged || modelChanged || waitingChanged) {
           const now = new Date().toISOString();
           const next = await this.opts.stateStore.updateConversationMeta(current.conversationId, {
             status: "running",
             waitingForDependents: false,
             activeSubagentCount: 0,
+            activeBackgroundTaskCount: 0,
             lastErrorDetail: undefined,
             ...(resolvedModel ? { modelName: resolvedModel } : {}),
             lastUpdatedAt: now,
@@ -721,17 +749,22 @@ export class RelayEngine {
 
       let current = this.opts.stateStore.findByConversationId(payload.conversationId);
       const isFailure = Boolean(payload.error) || isErrorTermination(payload.terminationReason);
-      const isWaitingForDependents = !isFailure && payload.fullyIdle === false;
-      const activeSubagentCount = isWaitingForDependents
-        ? await this.getActiveSubagentCount(payload.conversationId)
+      const transcriptPath = payload.transcriptPath || getDefaultTranscriptPath(payload.conversationId, this.opts.dataDir);
+      const activeBackgroundTaskCount = !isFailure
+        ? await this.getActiveBackgroundTaskCount(transcriptPath)
         : 0;
-      const runningDetail = isWaitingForDependents
-        ? activeSubagentCount > 0
-          ? `等子任务 (${activeSubagentCount})`
-          : "等后台任务"
+      const isWaitingForDependents = !isFailure && payload.fullyIdle === false;
+      const activeSubagentCount =
+        !isFailure && (isWaitingForDependents || activeBackgroundTaskCount > 0)
+          ? await this.getActiveSubagentCount(payload.conversationId)
+          : 0;
+      const hasActiveDependents =
+        !isFailure && (activeBackgroundTaskCount > 0 || activeSubagentCount > 0);
+      const isEffectivelyWaiting = !isFailure && (isWaitingForDependents || hasActiveDependents);
+      const runningDetail = isEffectivelyWaiting
+        ? formatRunningDetail(activeSubagentCount, activeBackgroundTaskCount, isWaitingForDependents)
         : undefined;
       const outcome: ReactionOutcome = isFailure ? "failed" : "completed";
-      const transcriptPath = payload.transcriptPath || getDefaultTranscriptPath(payload.conversationId, this.opts.dataDir);
       const errorDetail = isFailure ? (payload.error || payload.terminationReason || "执行异常中止") : undefined;
 
       let convMeta: AgyConversation | undefined;
@@ -762,7 +795,7 @@ export class RelayEngine {
         // Auto-open a live status card for this pinned conversation on first reply during active handover.
         const initialStatus: ConversationCardStatus = isFailure
           ? "error"
-          : isWaitingForDependents
+          : isEffectivelyWaiting
             ? "running"
             : "idle";
         const initialExcerpt = latestFromBatch ? makeExcerpt(latestFromBatch.text, 250) : undefined;
@@ -793,6 +826,7 @@ export class RelayEngine {
             status: initialStatus,
             waitingForDependents: isWaitingForDependents,
             activeSubagentCount,
+            activeBackgroundTaskCount,
             lastErrorDetail: errorDetail,
             lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
             ...(stopModel ? { modelName: stopModel } : {}),
@@ -819,7 +853,7 @@ export class RelayEngine {
 
       const nextStatus: ConversationCardStatus = isFailure
         ? "error"
-        : isWaitingForDependents
+        : isEffectivelyWaiting
           ? "running"
           : "idle";
       let fallbackLatestReply: { text: string; model?: string } | undefined;
@@ -847,6 +881,7 @@ export class RelayEngine {
         status: nextStatus,
         waitingForDependents: isWaitingForDependents,
         activeSubagentCount,
+        activeBackgroundTaskCount,
         lastErrorDetail: errorDetail,
         ...(nextModel ? { modelName: nextModel } : {}),
         lastExcerpt: nextExcerpt,
@@ -882,7 +917,7 @@ export class RelayEngine {
         }
       }
 
-      if (payload.fullyIdle !== false || pushedNewReply || isFailure) {
+      if (isFailure || (!hasActiveDependents && (payload.fullyIdle !== false || pushedNewReply))) {
         const pendingIds = await this.opts.stateStore.consumePendingMessages(current.conversationId);
         for (const msgId of pendingIds) {
           this.trackBackground(this.reactions.finished(msgId, outcome));
@@ -957,6 +992,7 @@ export class RelayEngine {
             status: "waiting",
             waitingForDependents: false,
             activeSubagentCount: 0,
+            activeBackgroundTaskCount: 0,
             lastErrorDetail: undefined,
             lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
             ...(askModel ? { modelName: askModel } : {}),
@@ -987,6 +1023,7 @@ export class RelayEngine {
         status: "waiting",
         waitingForDependents: false,
         activeSubagentCount: 0,
+        activeBackgroundTaskCount: 0,
         lastErrorDetail: undefined,
         lastUpdatedAt: now,
       });
@@ -1108,10 +1145,13 @@ export class RelayEngine {
       if (skipConversationId && mapping.conversationId === skipConversationId) continue;
 
       const conv = byId.get(mapping.conversationId);
+      const transcriptPath = getDefaultTranscriptPath(mapping.conversationId, this.opts.dataDir);
       const activeSubagentCount = await this.getActiveSubagentCount(mapping.conversationId);
+      const activeBackgroundTaskCount = await this.getActiveBackgroundTaskCount(transcriptPath);
       const { effectivelyRunning, waitingForDependents, runningDetail } = this.resolveEffectiveRunningState(
         conv,
         activeSubagentCount,
+        activeBackgroundTaskCount,
         mapping,
       );
       const nextStatus: ConversationCardStatus = effectivelyRunning
@@ -1126,6 +1166,7 @@ export class RelayEngine {
         pinned: conv?.pinned ?? mapping.pinned,
         waitingForDependents,
         activeSubagentCount,
+        activeBackgroundTaskCount,
         lastErrorDetail: nextErrorDetail,
         lastUpdatedAt: nextUpdatedAt,
       });
@@ -1323,9 +1364,11 @@ export class RelayEngine {
       openedTitle = conv?.title ?? existing?.title ?? action.conversationId;
       const transcriptPath = getDefaultTranscriptPath(action.conversationId, this.opts.dataDir);
       const activeSubagentCount = await this.getActiveSubagentCount(action.conversationId);
+      const activeBackgroundTaskCount = await this.getActiveBackgroundTaskCount(transcriptPath);
       const { effectivelyRunning, waitingForDependents, runningDetail } = this.resolveEffectiveRunningState(
         conv,
         activeSubagentCount,
+        activeBackgroundTaskCount,
         existing,
       );
       const status: ConversationCardStatus = effectivelyRunning
@@ -1366,6 +1409,7 @@ export class RelayEngine {
           status,
           waitingForDependents,
           activeSubagentCount,
+          activeBackgroundTaskCount,
           lastErrorDetail: nextErrorDetail,
           ...(modelName ? { modelName } : {}),
           lastExcerpt: excerpt,
@@ -1424,6 +1468,7 @@ export class RelayEngine {
           status,
           waitingForDependents,
           activeSubagentCount,
+          activeBackgroundTaskCount,
           lastErrorDetail: nextErrorDetail,
           lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
           hasLiveCard: true,
@@ -1485,6 +1530,7 @@ export class RelayEngine {
           status: "running",
           waitingForDependents: false,
           activeSubagentCount: 0,
+          activeBackgroundTaskCount: 0,
           lastErrorDetail: undefined,
           lastUpdatedAt: now,
         });
@@ -1954,9 +2000,11 @@ export class RelayEngine {
               (await extractLatestModelName(transcriptPath)) ??
               existing?.modelName;
             const activeSubagentCount = await this.getActiveSubagentCount(conv.conversationId);
+            const activeBackgroundTaskCount = await this.getActiveBackgroundTaskCount(transcriptPath);
             const { effectivelyRunning, waitingForDependents, runningDetail } = this.resolveEffectiveRunningState(
               conv,
               activeSubagentCount,
+              activeBackgroundTaskCount,
               existing,
             );
             const status: ConversationCardStatus = effectivelyRunning
@@ -1993,6 +2041,7 @@ export class RelayEngine {
                 status,
                 waitingForDependents,
                 activeSubagentCount,
+                activeBackgroundTaskCount,
                 lastErrorDetail: errorDetail,
                 lastRenderedCardHash: computeLiveCardFingerprint(cardInput),
                 ...(modelName ? { modelName } : {}),
@@ -2030,10 +2079,13 @@ export class RelayEngine {
           const liveConv = byId.get(current.conversationId);
           const isDesktopPinned = Boolean(liveConv && liveConv.pinned && !liveConv.archived);
           const nextTitle = liveConv?.title ?? current.title;
+          const transcriptPath = getDefaultTranscriptPath(current.conversationId, this.opts.dataDir);
           const activeSubagentCount = await this.getActiveSubagentCount(current.conversationId);
+          const activeBackgroundTaskCount = await this.getActiveBackgroundTaskCount(transcriptPath);
           const { effectivelyRunning, waitingForDependents, runningDetail } = this.resolveEffectiveRunningState(
             liveConv,
             activeSubagentCount,
+            activeBackgroundTaskCount,
             current,
           );
           const nextStatus: ConversationCardStatus = effectivelyRunning
@@ -2043,7 +2095,6 @@ export class RelayEngine {
               : "idle";
           const nextErrorDetail = nextStatus === "error" ? current.lastErrorDetail : undefined;
           const nextUpdatedAt = pickLatestIso(liveConv?.updateTime, current.lastUpdatedAt);
-          const transcriptPath = getDefaultTranscriptPath(current.conversationId, this.opts.dataDir);
           let nextModelName = current.modelName;
           let nextExcerpt = current.lastExcerpt;
 
@@ -2096,6 +2147,7 @@ export class RelayEngine {
               isDesktopPinned !== Boolean(current.pinned) ||
               waitingForDependents !== Boolean(current.waitingForDependents) ||
               activeSubagentCount !== (current.activeSubagentCount ?? 0) ||
+              activeBackgroundTaskCount !== (current.activeBackgroundTaskCount ?? 0) ||
               nextErrorDetail !== current.lastErrorDetail;
             if (metaChanged) {
               await this.opts.stateStore.updateConversationMeta(current.conversationId, {
@@ -2104,6 +2156,7 @@ export class RelayEngine {
                 status: nextStatus,
                 waitingForDependents,
                 activeSubagentCount,
+                activeBackgroundTaskCount,
                 lastErrorDetail: nextErrorDetail,
                 ...(nextModelName ? { modelName: nextModelName } : {}),
                 ...(nextExcerpt !== undefined ? { lastExcerpt: nextExcerpt } : {}),
@@ -2166,6 +2219,7 @@ export class RelayEngine {
             nextFeishuPinned !== current.feishuPinned ||
             waitingForDependents !== Boolean(current.waitingForDependents) ||
             activeSubagentCount !== (current.activeSubagentCount ?? 0) ||
+            activeBackgroundTaskCount !== (current.activeBackgroundTaskCount ?? 0) ||
             nextErrorDetail !== current.lastErrorDetail;
 
           if (metaChanged) {
@@ -2175,6 +2229,7 @@ export class RelayEngine {
               status: nextStatus,
               waitingForDependents,
               activeSubagentCount,
+              activeBackgroundTaskCount,
               lastErrorDetail: nextErrorDetail,
               ...(nextModelName ? { modelName: nextModelName } : {}),
               ...(nextExcerpt !== undefined ? { lastExcerpt: nextExcerpt } : {}),
@@ -2424,9 +2479,23 @@ export class RelayEngine {
     }
   }
 
+  private async getActiveBackgroundTaskCount(transcriptPath: string): Promise<number> {
+    const lsSessionStartedAt = this.opts.stateStore.getLsSessionStartedAt();
+    const parsedMin = lsSessionStartedAt ? Date.parse(lsSessionStartedAt) : Number.NaN;
+    const minCreatedAtMs = Number.isFinite(parsedMin) ? parsedMin : undefined;
+    try {
+      return await countActiveBackgroundTasks(transcriptPath, {
+        ...(minCreatedAtMs !== undefined ? { minCreatedAtMs } : {}),
+      });
+    } catch {
+      return 0;
+    }
+  }
+
   private resolveEffectiveRunningState(
     liveConv: AgyConversation | undefined,
     activeSubagentCount: number,
+    activeBackgroundTaskCount: number,
     current?: ConversationMapping,
   ): {
     effectivelyRunning: boolean;
@@ -2438,7 +2507,13 @@ export class RelayEngine {
 
     if (parentRunning) {
       waitingForDependents = false;
-    } else if (liveConv && liveConv.running === false && activeSubagentCount === 0 && waitingForDependents) {
+    } else if (
+      liveConv &&
+      liveConv.running === false &&
+      activeSubagentCount === 0 &&
+      activeBackgroundTaskCount === 0 &&
+      waitingForDependents
+    ) {
       const liveTs = liveConv.updateTime ? Date.parse(liveConv.updateTime) : Number.NaN;
       const lastTs = current?.lastUpdatedAt ? Date.parse(current.lastUpdatedAt) : Number.NaN;
       if (
@@ -2449,13 +2524,11 @@ export class RelayEngine {
       }
     }
 
-    const effectivelyRunning = parentRunning || activeSubagentCount > 0 || waitingForDependents;
-    let runningDetail: string | undefined;
-    if (!parentRunning && activeSubagentCount > 0) {
-      runningDetail = `等子任务 (${activeSubagentCount})`;
-    } else if (!parentRunning && waitingForDependents) {
-      runningDetail = "等后台任务";
-    }
+    const effectivelyRunning =
+      parentRunning || activeSubagentCount > 0 || activeBackgroundTaskCount > 0 || waitingForDependents;
+    const runningDetail = !parentRunning
+      ? formatRunningDetail(activeSubagentCount, activeBackgroundTaskCount, waitingForDependents)
+      : undefined;
 
     return { effectivelyRunning, waitingForDependents, runningDetail };
   }

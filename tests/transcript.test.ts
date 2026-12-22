@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
   cleanDesktopUserInput,
+  clearTranscriptBackgroundTaskCache,
   clearTranscriptModelCache,
   computeUserTextFingerprint,
+  countActiveBackgroundTasks,
   extractLatestModelName,
   extractLatestPlannerReply,
   extractSyncBatch,
@@ -465,5 +467,206 @@ describe("transcript parser", () => {
     );
     const m3 = await extractLatestModelName(transcriptPath);
     assert.equal(m3, "claude-opus-5-5-high");
+  });
+
+  it("v2.7.1 countActiveBackgroundTasks tracks running tasks, clears finished/cancelled/restarted/timer tasks, and guards stale zombies", async () => {
+    clearTranscriptBackgroundTaskCache();
+    const convRoot = join(dir, "conv-bg-tasks", ".system_generated");
+    const logsDir = join(convRoot, "logs");
+    const tasksDir = join(convRoot, "tasks");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(tasksDir, { recursive: true });
+    const transcriptPath = join(logsDir, "transcript.jsonl");
+
+    const nowMs = Date.parse("2026-12-22T03:00:00.000Z");
+    const tenMinAgo = new Date(nowMs - 10 * 60_000).toISOString();
+    const eightMinAgo = new Date(nowMs - 8 * 60_000).toISOString();
+    const fiveMinAgo = new Date(nowMs - 5 * 60_000).toISOString();
+    const twoMinAgo = new Date(nowMs - 2 * 60_000).toISOString();
+
+    const baseLines = [
+      // Pre-restart task should be cut off by server restart barrier.
+      JSON.stringify({
+        step_index: 1,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: tenMinAgo,
+        content: "Tool is running as a background task with task id: conv-bg/task-1\nTask Description: old job",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: eightMinAgo,
+        content:
+          "<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+      }),
+      // Finished task.
+      JSON.stringify({
+        step_index: 3,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: fiveMinAgo,
+        content: "Tool is running as a background task with task id: conv-bg/task-3\nTask Description: npm test",
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: twoMinAgo,
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] sender=conv-bg/task-3 content=Task id "conv-bg/task-3" finished with result:\nOK',
+      }),
+      // Cancelled task.
+      JSON.stringify({
+        step_index: 5,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: fiveMinAgo,
+        content: "Tool is running as a background task with task id: conv-bg/task-5\nTask Description: sleep 999",
+      }),
+      JSON.stringify({
+        step_index: 6,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: twoMinAgo,
+        content: 'Task "conv-bg/task-5" cancelled.',
+      }),
+      // Killed task.
+      JSON.stringify({
+        step_index: 7,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: fiveMinAgo,
+        content: "Tool is running as a background task with task id: conv-bg/task-7\nTask Description: long loop",
+      }),
+      JSON.stringify({
+        step_index: 8,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: twoMinAgo,
+        content: 'Killed task "conv-bg/task-7".',
+      }),
+      // Fired one-shot timer.
+      JSON.stringify({
+        step_index: 9,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: fiveMinAgo,
+        content: "Tool is running as a background task with task id: conv-bg/task-9\nTask Description: Timer: 2m, Prompt: check build",
+      }),
+      JSON.stringify({
+        step_index: 10,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: twoMinAgo,
+        content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-22T02:58:00Z sender=conv-bg/task-9 priority=MESSAGE_PRIORITY_HIGH content=check build",
+      }),
+      // Still-running task (even with a still-running notification).
+      JSON.stringify({
+        step_index: 11,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: fiveMinAgo,
+        content: "Tool is running as a background task with task id: conv-bg/task-11\nTask Description: python3 watch_build.py",
+      }),
+      JSON.stringify({
+        step_index: 12,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: twoMinAgo,
+        content: '<SYSTEM_MESSAGE>\n[Message] sender=conv-bg/task-11 content=Task id "conv-bg/task-11" is still running after 180s.',
+      }),
+    ];
+
+    await writeFile(transcriptPath, `${baseLines.join("\n")}\n`, "utf8");
+    assert.equal(await countActiveBackgroundTasks(transcriptPath, { nowMs }), 1);
+    // Cached repeat call returns same count quickly.
+    assert.equal(await countActiveBackgroundTasks(transcriptPath, { nowMs }), 1);
+
+    // LS restart cutoff (minCreatedAtMs newer than task-11) immediately excludes it.
+    assert.equal(
+      await countActiveBackgroundTasks(transcriptPath, {
+        nowMs,
+        minCreatedAtMs: Date.parse(twoMinAgo),
+      }),
+      0,
+    );
+
+    // Completion SYSTEM_MESSAGE clears task-11 cleanly (and invalidates cache).
+    const doneLines = [
+      ...baseLines,
+      JSON.stringify({
+        step_index: 13,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: new Date(nowMs - 30_000).toISOString(),
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] sender=conv-bg/task-11 content=Task id "conv-bg/task-11" finished with result:\nexit 0',
+      }),
+    ];
+    await writeFile(transcriptPath, `${doneLines.join("\n")}\n`, "utf8");
+    assert.equal(await countActiveBackgroundTasks(transcriptPath, { nowMs }), 0);
+
+    // Stale multi-day zombie task guard: > 6h old with stale log -> 0; > 6h old with fresh log -> 1!
+    const staleConvRoot = join(dir, "conv-bg-stale", ".system_generated");
+    await mkdir(join(staleConvRoot, "logs"), { recursive: true });
+    await mkdir(join(staleConvRoot, "tasks"), { recursive: true });
+    const staleTranscript = join(staleConvRoot, "logs", "transcript.jsonl");
+    const fourDaysAgo = new Date(nowMs - 4 * 24 * 3600_000).toISOString();
+    const tenHoursAgo = new Date(nowMs - 10 * 3600_000).toISOString();
+    await writeFile(
+      staleTranscript,
+      `${[
+        JSON.stringify({
+          step_index: 1,
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: fourDaysAgo,
+          content: "Tool is running as a background task with task id: stale/task-100\nTask Description: zombie task",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: tenHoursAgo,
+          content: "Tool is running as a background task with task id: stale/task-200\nTask Description: long training job",
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const zombieLog = join(staleConvRoot, "tasks", "task-100.log");
+    await writeFile(zombieLog, "old log\n", "utf8");
+    const fourDaysAgoDate = new Date(nowMs - 4 * 24 * 3600_000);
+    await utimes(zombieLog, fourDaysAgoDate, fourDaysAgoDate);
+
+    // Without active log on task-200, both are stale (> 6h) -> 0!
+    assert.equal(await countActiveBackgroundTasks(staleTranscript, { nowMs }), 0);
+
+    // Touch task-200.log within last 6h -> task-200 is recognized as actively running (count = 1), zombie still 0!
+    const activeLog = join(staleConvRoot, "tasks", "task-200.log");
+    await writeFile(activeLog, "epoch 42...\n", "utf8");
+    const oneMinAgoDate = new Date(nowMs - 60_000);
+    await utimes(activeLog, oneMinAgoDate, oneMinAgoDate);
+    assert.equal(await countActiveBackgroundTasks(staleTranscript, { nowMs }), 1);
+
+    // Expired silent timer (past duration + grace) is excluded even within 6h.
+    const timerConvRoot = join(dir, "conv-bg-timer", ".system_generated");
+    await mkdir(join(timerConvRoot, "logs"), { recursive: true });
+    const timerTranscript = join(timerConvRoot, "logs", "transcript.jsonl");
+    await writeFile(
+      timerTranscript,
+      `${JSON.stringify({
+        step_index: 1,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: tenMinAgo,
+        content: "Tool is running as a background task with task id: timer/task-1\nTask Description: Timer: 2m, Prompt: watchdog",
+      })}\n`,
+      "utf8",
+    );
+    assert.equal(await countActiveBackgroundTasks(timerTranscript, { nowMs }), 0);
+    assert.equal(await countActiveBackgroundTasks(timerTranscript, { nowMs: Date.parse(tenMinAgo) + 60_000 }), 1);
   });
 });

@@ -157,13 +157,50 @@ describe("StateStore", () => {
     await store.updateConversationMeta("c20", {
       waitingForDependents: true,
       activeSubagentCount: 3,
+      activeBackgroundTaskCount: 2,
       lastRenderedCardHash: "sha256_card_hash_1",
       lastErrorDetail: "transient failure",
     });
     const reloadedV262 = loadStateSync(v20Path).mappings.c20;
     assert.equal(reloadedV262?.waitingForDependents, true);
     assert.equal(reloadedV262?.activeSubagentCount, 3);
+    assert.equal(reloadedV262?.activeBackgroundTaskCount, 2);
     assert.equal(reloadedV262?.lastRenderedCardHash, "sha256_card_hash_1");
     assert.equal(reloadedV262?.lastErrorDetail, "transient failure");
+  });
+
+  it("v2.7.1 recordLsAddress persists LS port without hiding tasks on first boot and marks lsSessionStartedAt only when port changes", async () => {
+    const lsStatePath = join(dir, "ls-state.json");
+    const store = new StateStore(lsStatePath);
+
+    // 1. Unset -> sets lastLsAddress WITHOUT setting lsSessionStartedAt.
+    const first = await store.recordLsAddress("localhost:50001", "2026-12-22T01:00:00.000Z");
+    assert.equal(first.changed, false);
+    assert.equal(first.lsSessionStartedAt, undefined);
+    assert.equal(store.getLsSessionStartedAt(), undefined);
+    const afterFirst = loadStateSync(lsStatePath);
+    assert.equal(afterFirst.lastLsAddress, "localhost:50001");
+    assert.equal(afterFirst.lsSessionStartedAt, undefined);
+
+    // 2. Same port (Sidecar hot-restart) -> unchanged, preserves lsSessionStartedAt (still undefined).
+    const sameStore = new StateStore(lsStatePath);
+    const same = await sameStore.recordLsAddress("localhost:50001", "2026-12-22T01:05:00.000Z");
+    assert.equal(same.changed, false);
+    assert.equal(same.lsSessionStartedAt, undefined);
+
+    // 3. Different port (Antigravity Desktop / LS restarted) -> sets lsSessionStartedAt = now.
+    const restarted = await sameStore.recordLsAddress("localhost:50999", "2026-12-22T02:00:00.000Z");
+    assert.equal(restarted.changed, true);
+    assert.equal(restarted.lsSessionStartedAt, "2026-12-22T02:00:00.000Z");
+    const afterRestart = loadStateSync(lsStatePath);
+    assert.equal(afterRestart.lastLsAddress, "localhost:50999");
+    assert.equal(afterRestart.lsSessionStartedAt, "2026-12-22T02:00:00.000Z");
+
+    // 4. Subsequent Sidecar hot-restart on the same new port preserves lsSessionStartedAt untouched!
+    const reloadedStore = new StateStore(lsStatePath);
+    const hotRestart = await reloadedStore.recordLsAddress("localhost:50999", "2026-12-22T02:15:00.000Z");
+    assert.equal(hotRestart.changed, false);
+    assert.equal(hotRestart.lsSessionStartedAt, "2026-12-22T02:00:00.000Z");
+    assert.equal(reloadedStore.getLsSessionStartedAt(), "2026-12-22T02:00:00.000Z");
   });
 });

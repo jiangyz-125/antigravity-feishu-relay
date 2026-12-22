@@ -1,6 +1,6 @@
 {
   "name": "agy-lark-relay",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "description": "Bidirectional 1v1 Feishu / Lark relay for Antigravity 2.0 — pinned directory card, live status cards, and headless Markdown replies.",
   "type": "module",
   "license": "MIT",
