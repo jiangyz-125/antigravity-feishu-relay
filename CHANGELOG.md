@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.7.4]
+
+### Added
+- **macOS LaunchAgent Crash Watchdog (`watchdog install|uninstall|status|tick`)**: Optional active-gated LaunchAgent (`com.agy-lark-relay.watchdog`, 30 s `StartInterval`, `Aqua` session) that silently checks whether Antigravity Desktop is running only while handover is `ON`, relaunches it in the background (`open -g -a`) with a 90 s cooldown and a 3-launches/10 min circuit breaker, and performs zero disk writes on healthy or inactive ticks.
+- **Post-Crash Sidecar Recovery Notification**: On the first Feishu WebSocket connection after a watchdog relaunch (within 15 min), the sidecar atomically consumes the one-shot recovery marker, notifies the paired 1v1 chat once, and triggers an immediate pinned/directory card sync.
+
+### Fixed
+- **Feishu DLP Content-Audit (`code 230028`) Fallback & Unblock**: When Feishu rejects a mirrored thread card with content-audit error `code 230028` (e.g., `contain sensitive data: EMAIL_ADDRESS`), `syncTranscriptEntries` now retries once with sensitive patterns masked (`[邮箱已脱敏]`, `[号码已脱敏]`, `[证件号已脱敏]`), falls back to a safe notice card if still blocked, and advances the sync cursor so periodic 30 s backfill never loops indefinitely while preserving retries for transient network errors.
+
+---
+
 ## [2.7.3]
 
 ### Fixed

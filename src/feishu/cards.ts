@@ -312,26 +312,34 @@ function splitChunkBalanceFences(text: string, maxChars: number): string[] {
   return chunks;
 }
 
-export function splitMarkdownCards(
+export function splitMarkdownChunks(
   markdownText: string,
   maxChars = 3500,
   maxBytes = MAX_REPLY_CARD_BYTES,
-): Array<Record<string, unknown>> {
+): string[] {
   const trimmed = sanitizeMarkdown(markdownText).trim();
   if (!trimmed) return [];
 
   let charBudget = maxChars;
   while (charBudget >= 400) {
     const textChunks = splitChunkBalanceFences(trimmed, charBudget);
-    const cards = textChunks.map(chunk => buildHeadlessMarkdownCard(chunk));
-    const allFit = cards.every(card => Buffer.byteLength(JSON.stringify(card)) <= maxBytes);
-    if (allFit) return cards;
+    const allFit = textChunks.every(
+      chunk => Buffer.byteLength(JSON.stringify(buildHeadlessMarkdownCard(chunk))) <= maxBytes,
+    );
+    if (allFit) return textChunks;
     charBudget = Math.floor(charBudget * 0.65);
   }
 
   // Last-resort hard split for extreme multi-byte payloads.
-  const textChunks = splitChunkBalanceFences(trimmed, 400);
-  return textChunks.map(chunk => buildHeadlessMarkdownCard(chunk));
+  return splitChunkBalanceFences(trimmed, 400);
+}
+
+export function splitMarkdownCards(
+  markdownText: string,
+  maxChars = 3500,
+  maxBytes = MAX_REPLY_CARD_BYTES,
+): Array<Record<string, unknown>> {
+  return splitMarkdownChunks(markdownText, maxChars, maxBytes).map(chunk => buildHeadlessMarkdownCard(chunk));
 }
 
 function directoryDot(conv: AgyConversation, mapping?: ConversationMapping): string {

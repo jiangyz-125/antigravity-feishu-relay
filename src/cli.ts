@@ -19,8 +19,16 @@ import {
   validateConfigCredentials,
 } from "./config.js";
 import { callControlApi, loadRuntimeInfoSync } from "./control.js";
-import { createFeishuGateway } from "./feishu/gateway.js";
 import type { HandoverSummary, RelayDomain, RelayStatusSnapshot } from "./types.js";
+import {
+  WATCHDOG_LABEL,
+  getDefaultWatchdogPlistPath,
+  getWatchdogStatus,
+  installWatchdog,
+  runWatchdogTick,
+  uninstallWatchdog,
+  type WatchdogStatus,
+} from "./watchdog.js";
 
 const PLUGIN_NAME = "agy-lark-relay";
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -310,6 +318,7 @@ const VALUE_FLAGS = new Set([
   "default-model",
   "allowed-open-ids",
   "relay-chat-id",
+  "app-path",
 ]);
 
 export function parseFlags(argv: string[]) {
@@ -338,7 +347,7 @@ export function parseFlags(argv: string[]) {
       positionals.push(arg);
     }
   }
-  return { command: positionals[0] ?? "help", flags };
+  return { command: positionals[0] ?? "help", subcommand: positionals[1], positionals, flags };
 }
 
 interface InstallFlagOverrides {
@@ -532,6 +541,7 @@ async function cmdInstall(flags: Map<string, string | boolean>): Promise<void> {
 
   let botOpenId = input.botOpenId;
   if (!skipVerify) {
+    const { createFeishuGateway } = await import("./feishu/gateway.js");
     const gateway = createFeishuGateway({
       appId: input.appId,
       appSecret: input.appSecret,
@@ -560,6 +570,24 @@ async function cmdInstall(flags: Map<string, string | boolean>): Promise<void> {
 
   const installedDir = await installPluginFiles({ pluginDir });
   console.log(`✔ Installed Antigravity plugin to ${installedDir}`);
+
+  if (process.platform === "darwin") {
+    const watchdogPlistPath = getDefaultWatchdogPlistPath();
+    if (existsSync(watchdogPlistPath)) {
+      try {
+        await installWatchdog({
+          configDir,
+          cliPath: join(installedDir, "dist", "cli.js"),
+          plistPath: watchdogPlistPath,
+        });
+        console.log(`✔ Refreshed macOS LaunchAgent watchdog (${WATCHDOG_LABEL})`);
+      } catch (error) {
+        console.log(
+          `⚠ Failed to refresh macOS LaunchAgent watchdog: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
 
   if (skipWait) return;
 
@@ -617,6 +645,27 @@ async function cmdUninstall(flags: Map<string, string | boolean>): Promise<void>
   }
 }
 
+function formatWatchdogStatusLine(watchdog: WatchdogStatus): string {
+  if (!watchdog.supported) {
+    return `unsupported (${process.platform})`;
+  }
+  if (watchdog.installed && watchdog.loaded) {
+    return `active (launchd ${watchdog.intervalSeconds}s, active-gated)`;
+  }
+  if (watchdog.installed) {
+    return "installed (not loaded)";
+  }
+  return "not installed";
+}
+
+function resolveWatchdogCliPath(pluginDir: string): string {
+  const installedCliPath = join(pluginDir, "dist", "cli.js");
+  if (existsSync(installedCliPath)) {
+    return installedCliPath;
+  }
+  return resolve(__dirname, "cli.js");
+}
+
 async function cmdStatus(flags: Map<string, string | boolean>): Promise<void> {
   const asJson = flags.get("json") === true;
   const configDir = typeof flags.get("config-dir") === "string" ? String(flags.get("config-dir")) : getDefaultConfigDir();
@@ -631,6 +680,7 @@ async function cmdStatus(flags: Map<string, string | boolean>): Promise<void> {
   } catch {
     sidecarStatus = undefined;
   }
+  const watchdog = await getWatchdogStatus({ configDir });
 
   const report = {
     installed,
@@ -648,6 +698,7 @@ async function cmdStatus(flags: Map<string, string | boolean>): Promise<void> {
       mappedCount: 0,
       mappings: [],
     }),
+    watchdog,
   };
 
   if (asJson) {
@@ -668,6 +719,97 @@ async function cmdStatus(flags: Map<string, string | boolean>): Promise<void> {
   console.log(`Relay switch     : ${report.active ? "ON (handover active)" : "OFF (desktop local)"}`);
   console.log(`Directory card   : ${report.directoryCardMessageId ?? "none"}`);
   console.log(`Live/mapped convs: ${report.mappedCount}`);
+  console.log(`Watchdog         : ${formatWatchdogStatusLine(watchdog)}`);
+}
+
+async function cmdWatchdog(subcommand: string | undefined, flags: Map<string, string | boolean>): Promise<void> {
+  const asJson = flags.get("json") === true;
+  const configDir = getStringFlag(flags, "config-dir") ?? getDefaultConfigDir();
+  const pluginDir = getStringFlag(flags, "plugin-dir") ?? getDefaultPluginDir();
+
+  switch (subcommand) {
+    case "install": {
+      const cliPath = resolveWatchdogCliPath(pluginDir);
+      const res = await installWatchdog({ configDir, cliPath });
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (!res.supported) {
+        console.log(`ℹ Watchdog LaunchAgent is only supported on macOS (current platform: ${process.platform}).`);
+        return;
+      }
+      console.log(
+        `✔ Installed macOS LaunchAgent watchdog (${res.label}, launchd ${res.intervalSeconds}s, active-gated)`,
+      );
+      console.log(`  Plist: ${res.plistPath}`);
+      console.log(`  CLI  : ${res.cliPath}`);
+      console.log(`  Log  : ${res.logPath}`);
+      return;
+    }
+    case "uninstall": {
+      const res = await uninstallWatchdog();
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (!res.supported) {
+        console.log(`ℹ Watchdog LaunchAgent is only supported on macOS (current platform: ${process.platform}).`);
+        return;
+      }
+      console.log(
+        `✔ Uninstalled macOS LaunchAgent watchdog (${res.label})${res.removedPlist ? ` · removed ${res.plistPath}` : ""}`,
+      );
+      return;
+    }
+    case "status": {
+      const status = await getWatchdogStatus({ configDir });
+      if (asJson) {
+        console.log(JSON.stringify(status, null, 2));
+        return;
+      }
+      console.log(`Watchdog         : ${formatWatchdogStatusLine(status)}`);
+      console.log(`Label            : ${status.label}`);
+      console.log(`Plist            : ${status.plistPath}`);
+      console.log(`Log              : ${status.logPath}`);
+      console.log(`Launches (10m)   : ${status.launchesInWindow}`);
+      if (status.lastLaunchAt) {
+        console.log(`Last launch      : ${status.lastLaunchAt}`);
+      }
+      if (status.hasPendingRecoveryNotify) {
+        console.log("Pending notify   : yes (will send on next sidecar Feishu connect)");
+      }
+      return;
+    }
+    case "tick": {
+      const appPath = getStringFlag(flags, "app-path");
+      const result = await runWatchdogTick({
+        configDir,
+        ...(appPath ? { appPath } : {}),
+      });
+      if (asJson) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      if (process.stdout.isTTY) {
+        console.log(`Watchdog tick: ${result.action}${result.triggeredAt ? ` (${result.triggeredAt})` : ""}`);
+      }
+      return;
+    }
+    case undefined:
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(`Usage:
+  agy-lark-relay watchdog install [--config-dir <dir>] [--plugin-dir <dir>] [--json]
+  agy-lark-relay watchdog uninstall [--json]
+  agy-lark-relay watchdog status [--config-dir <dir>] [--json]
+  agy-lark-relay watchdog tick [--config-dir <dir>] [--app-path <path>] [--json]
+`);
+      return;
+    default:
+      throw new Error(`Unknown watchdog subcommand: ${subcommand} (expected install, uninstall, status, or tick)`);
+  }
 }
 
 async function cmdHandover(flags: Map<string, string | boolean>): Promise<void> {
@@ -753,7 +895,7 @@ async function cmdReload(flags: Map<string, string | boolean>): Promise<void> {
 }
 
 function printHelp(): void {
-  let version = "2.7.3";
+  let version = "2.7.4";
   try {
     const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8")) as { version?: string };
     if (pkg.version) version = pkg.version;
@@ -776,11 +918,12 @@ Usage:
   agy-lark-relay handback [--json]
   agy-lark-relay reset [--json]
   agy-lark-relay reload
+  agy-lark-relay watchdog <install|uninstall|status|tick> [--json]
 `);
 }
 
 export async function runCli(argv: string[]): Promise<void> {
-  const { command, flags } = parseFlags(argv);
+  const { command, subcommand, flags } = parseFlags(argv);
   if (flags.get("help") === true) {
     printHelp();
     return;
@@ -809,6 +952,9 @@ export async function runCli(argv: string[]): Promise<void> {
       break;
     case "reload":
       await cmdReload(flags);
+      break;
+    case "watchdog":
+      await cmdWatchdog(subcommand, flags);
       break;
     case "help":
     case "--help":

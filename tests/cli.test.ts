@@ -290,4 +290,13 @@ describe("CLI plugin installer and uninstaller", () => {
     const afterContent = await readFile(envPath, "utf8");
     assert.equal(afterContent, beforeContent);
   });
+
+  it("parses watchdog subcommand flags cleanly", () => {
+    const parsed = parseFlags(["watchdog", "tick", "--json", "--config-dir", "/tmp/wd-cfg", "--app-path=/Applications/Antigravity.app"]);
+    assert.equal(parsed.command, "watchdog");
+    assert.equal(parsed.subcommand, "tick");
+    assert.equal(parsed.flags.get("json"), true);
+    assert.equal(parsed.flags.get("config-dir"), "/tmp/wd-cfg");
+    assert.equal(parsed.flags.get("app-path"), "/Applications/Antigravity.app");
+  });
 });

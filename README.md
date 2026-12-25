@@ -52,7 +52,7 @@ Requires macOS / Linux, **Node.js >= 20**, **Antigravity 2.0**, and a Feishu or 
 | Feishu 1v1 | `/on` · `/off` | Enable or pause relay (greys out cards in place) |
 | Feishu 1v1 | `/status` · `/reset` | Check health, or rebuild cards after clearing chat history |
 | Antigravity | `/handover` · `/handback` | Toggle relay from Desktop |
-| Terminal | `agy-lark-relay status` · `uninstall --purge-config` | Check status or remove plugin and config |
+| Terminal | `agy-lark-relay status` · `watchdog install` · `uninstall --purge-config` | Check status, install macOS crash watchdog, or remove plugin and config |
 
 ## How It Works
 

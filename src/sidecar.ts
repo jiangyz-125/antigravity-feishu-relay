@@ -6,8 +6,9 @@ import { createFeishuGateway } from "./feishu/gateway.js";
 import { RelayEngine } from "./relay.js";
 import { StateStore } from "./state.js";
 import type { FeishuGateway } from "./types.js";
+import { consumePendingRecoveryNotify } from "./watchdog.js";
 
-const PLUGIN_VERSION = "2.7.3";
+const PLUGIN_VERSION = "2.7.4";
 const PERIODIC_SYNC_INTERVAL_MS = 30_000;
 
 function log(message: string): void {
@@ -102,6 +103,39 @@ async function main(): Promise<void> {
     log,
   });
 
+  let checkedWatchdogRecovery = false;
+  async function maybeNotifyWatchdogRecovery(): Promise<void> {
+    if (checkedWatchdogRecovery) return;
+    checkedWatchdogRecovery = true;
+    try {
+      const notice = await consumePendingRecoveryNotify(config.configDir);
+      if (!notice) return;
+      const freshConfig = engine!.getConfig();
+      const chatId = freshConfig.relayChatId;
+      if (!engine!.isPaired() || !chatId || !stateStore.isActive()) {
+        log(
+          `Cleared watchdog recovery notice (triggeredAt=${notice.triggeredAt}) without notifying (paired=${engine!.isPaired()}, active=${stateStore.isActive()}).`,
+        );
+        return;
+      }
+      log(`Watchdog recovery detected (triggeredAt=${notice.triggeredAt}, reason=${notice.reason}); notifying Feishu.`);
+      await activeGateway
+        .sendMessage(
+          chatId,
+          "⚡ 检测到 Antigravity 异常退出，看门狗已自动拉起并恢复飞书连接。",
+          `watchdog-recovery:${notice.triggeredAt}`,
+        )
+        .catch(error => {
+          log(`Failed to send watchdog recovery notice: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      void engine!.syncPinnedAndDirectoryIfChanged().catch(error => {
+        log(`Post-recovery sync failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    } catch (error) {
+      log(`Watchdog recovery check failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   async function connectFeishu(): Promise<void> {
     const freshConfig = engine!.reloadConfig();
     const credError = validateConfigCredentials(freshConfig);
@@ -131,6 +165,7 @@ async function main(): Promise<void> {
       },
     });
     log(`Feishu WebSocket connected (domain=${freshConfig.domain}, paired=${engine!.isPaired()}).`);
+    await maybeNotifyWatchdogRecovery();
   }
 
   let reconnecting = false;

@@ -5,8 +5,12 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { AgyClient, CreateConversationOptions } from "../src/agy-client.js";
 import { loadConfigSync } from "../src/config.js";
-import { createFeishuGateway } from "../src/feishu/gateway.js";
-import { RelayEngine } from "../src/relay.js";
+import { createFeishuGateway, FeishuApiError } from "../src/feishu/gateway.js";
+import {
+  RelayEngine,
+  isFeishuContentAuditError,
+  maskSensitiveForFeishuAudit,
+} from "../src/relay.js";
 import { StateStore } from "../src/state.js";
 import type {
   AgyConversation,
@@ -30,6 +34,7 @@ function createFakeGateway(chatInfos: Record<string, ChatInfo> = {}) {
   let downloadResult: ImageAttachment | undefined;
   let sendCardHook: ((chatId: string, card: Record<string, unknown>) => void | Promise<void>) | undefined;
   let patchCardHook: ((messageId: string, card: Record<string, unknown>) => void | Promise<void>) | undefined;
+  let replyCardHook: ((rootId: string, card: Record<string, unknown>, key?: string) => void | Promise<void>) | undefined;
   let addReactionHook: ((messageId: string, emojiType: string) => void | Promise<void>) | undefined;
   let uploadImageHandler: ((filePath: string) => Promise<string | undefined>) | undefined;
 
@@ -57,6 +62,7 @@ function createFakeGateway(chatInfos: Record<string, ChatInfo> = {}) {
       return { messageId: `om_reply${msgSeq++}`, threadId: `omt_for_${rootId}` };
     },
     async replyCardInThread(rootId, card, key) {
+      if (replyCardHook) await replyCardHook(rootId, card, key);
       const messageId = `om_cardreply${msgSeq++}`;
       cardReplies.push({ rootId, card, key, messageId });
       return { messageId, threadId: `omt_for_${rootId}` };
@@ -113,6 +119,9 @@ function createFakeGateway(chatInfos: Record<string, ChatInfo> = {}) {
     },
     setPatchCardHook(fn?: (messageId: string, card: Record<string, unknown>) => void | Promise<void>) {
       patchCardHook = fn;
+    },
+    setReplyCardHook(fn?: (rootId: string, card: Record<string, unknown>, key?: string) => void | Promise<void>) {
+      replyCardHook = fn;
     },
     setAddReactionHook(fn?: (messageId: string, emojiType: string) => void | Promise<void>) {
       addReactionHook = fn;
@@ -3239,5 +3248,208 @@ describe("RelayEngine v2 Model C", () => {
     assert.equal(repeatOff.toast?.content, "交接已关闭（桌面端控制中）");
     assert.equal((repeatOff.card as { header: { template: string } }).header.template, "grey");
     await engine.waitForIdle();
+  });
+
+  it("v2.7.4: detects Feishu content-audit errors (code 230028) and masks sensitive patterns cleanly", () => {
+    assert.equal(
+      isFeishuContentAuditError(
+        new FeishuApiError(
+          "reply card in thread",
+          230028,
+          400,
+          "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS",
+        ),
+      ),
+      true,
+    );
+    assert.equal(
+      isFeishuContentAuditError(new Error("Feishu reply card in thread failed (code 230028) (HTTP 400)")),
+      true,
+    );
+    assert.equal(isFeishuContentAuditError(new Error("The messages do NOT pass the audit")), true);
+    assert.equal(isFeishuContentAuditError(new Error("contain sensitive data: MOBILE")), true);
+    assert.equal(isFeishuContentAuditError(new FeishuApiError("reply card in thread", 230020, 429, "rate limit")), false);
+    assert.equal(isFeishuContentAuditError(new Error("HTTP 503 service unavailable")), false);
+    assert.equal(isFeishuContentAuditError(null), false);
+
+    const masked = maskSensitiveForFeishuAudit(
+      "联系 alice.smith+ops@example-corp.org 或 13812345678 / +86 139-0000-1111，证件 11010519900101123X；保留 @larksuiteoapi/node-sdk 与 v2.7.4。",
+    );
+    assert.equal(
+      masked,
+      "联系 [邮箱已脱敏] 或 [号码已脱敏] / [号码已脱敏]，证件 [证件号已脱敏]；保留 @larksuiteoapi/node-sdk 与 v2.7.4。",
+    );
+  });
+
+  it("v2.7.4: retries once with masked text on Feishu code 230028, falls back to safe notice on double-230028, and still throws on transient errors", async () => {
+    const envDir = join(rootDir, "dlp-audit-230028");
+    await mkdir(envDir, { recursive: true });
+
+    const convs: AgyConversation[] = [
+      {
+        conversationId: "conv-dlp-masked",
+        title: "DLP Masked Retry",
+        running: false,
+        updateTime: "2026-12-25T06:00:00Z",
+        pinned: true,
+        archived: false,
+      },
+      {
+        conversationId: "conv-dlp-double",
+        title: "DLP Double Audit Block",
+        running: false,
+        updateTime: "2026-12-25T06:00:00Z",
+        pinned: true,
+        archived: false,
+      },
+      {
+        conversationId: "conv-transient",
+        title: "Transient Network Error",
+        running: false,
+        updateTime: "2026-12-25T06:00:00Z",
+        pinned: true,
+        archived: false,
+      },
+    ];
+
+    const agyClient: AgyClient = {
+      listConversations: async () => convs,
+      listPinnedConversations: async () => convs,
+      getConversation: async id => convs.find(c => c.conversationId === id),
+      sendUserMessage: async () => {},
+      createConversation: async () => ({
+        conversationId: "new",
+        title: "new",
+        running: true,
+        pinned: false,
+        archived: false,
+      }),
+    };
+
+    const fake = createFakeGateway();
+    const config = {
+      ...loadConfigSync(envDir),
+      appId: "cli_dlp274",
+      appSecret: "secret_dlp274",
+      domain: "feishu" as const,
+      allowedOpenIds: ["ou_owner1"],
+      relayChatId: "oc_dlp274",
+    };
+    const stateStore = new StateStore(config.statePath);
+    const engine = new RelayEngine({
+      config,
+      stateStore,
+      gateway: fake.gateway,
+      agyClient,
+      dataDir,
+      log: () => {},
+    });
+
+    await engine.handover();
+    const maskedRoot = stateStore.findByConversationId("conv-dlp-masked")!.threadRootId;
+    const doubleRoot = stateStore.findByConversationId("conv-dlp-double")!.threadRootId;
+    const transientRoot = stateStore.findByConversationId("conv-transient")!.threadRootId;
+
+    // Seed transcripts with sensitive & normal turns.
+    const tMasked = await writeTranscript("conv-dlp-masked", [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>请把联系人 demo.user@example.com 发我</USER_REQUEST>",
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        content: "已找到邮箱 demo.user@example.com 与手机 13800138000。",
+      },
+    ]);
+    const tDouble = await writeTranscript("conv-dlp-double", [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        content: "这是一段触发其他 DLP 策略的内部文本",
+      },
+    ]);
+    const tTransient = await writeTranscript("conv-transient", [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        content: "正常回复，遭遇临时 503 网络波动",
+      },
+    ]);
+
+    const auditErr = () =>
+      new FeishuApiError(
+        "reply card in thread",
+        230028,
+        400,
+        "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS",
+      );
+
+    // 1. Masked retry succeeds for both user & assistant entries; cursor advances so next sync emits 0.
+    const attemptedKeys: string[] = [];
+    fake.setReplyCardHook((rootId, card, key) => {
+      if (key) attemptedKeys.push(key);
+      if (rootId === maskedRoot && JSON.stringify(card).includes("demo.user@example.com")) {
+        throw auditErr();
+      }
+      if (rootId === doubleRoot && key && !key.endsWith(":audit_fallback")) {
+        throw auditErr();
+      }
+      if (rootId === transientRoot) {
+        throw new FeishuApiError("reply card in thread", undefined, 503, "Service Unavailable");
+      }
+    });
+
+    await engine.handleStopHook({ conversationId: "conv-dlp-masked", transcriptPath: tMasked });
+    const maskedReplies = fake.cardReplies.filter(r => r.rootId === maskedRoot);
+    assert.equal(maskedReplies.length, 2);
+    assert.ok(maskedReplies[0].key?.endsWith(":masked"));
+    assert.ok(maskedReplies[1].key?.endsWith(":masked"));
+    assert.equal(JSON.stringify(maskedReplies[0].card).includes("demo.user@example.com"), false);
+    assert.match(JSON.stringify(maskedReplies[0].card), /\[邮箱已脱敏\]/);
+    assert.equal(JSON.stringify(maskedReplies[1].card).includes("demo.user@example.com"), false);
+    assert.equal(JSON.stringify(maskedReplies[1].card).includes("13800138000"), false);
+    assert.match(JSON.stringify(maskedReplies[1].card), /\[邮箱已脱敏\]/);
+    assert.match(JSON.stringify(maskedReplies[1].card), /\[号码已脱敏\]/);
+    assert.equal(stateStore.findByConversationId("conv-dlp-masked")?.lastSyncedStep, 2);
+
+    // Next sync for conv-dlp-masked emits 0 new replies (unblocked!).
+    const countBeforeSecondSync = fake.cardReplies.filter(r => r.rootId === maskedRoot).length;
+    await engine.handleStopHook({ conversationId: "conv-dlp-masked", transcriptPath: tMasked });
+    assert.equal(fake.cardReplies.filter(r => r.rootId === maskedRoot).length, countBeforeSecondSync);
+
+    // 2. Double 230028 falls back to safe notice card and advances cursor so periodic backfill emits 0 next time.
+    await engine.handleStopHook({ conversationId: "conv-dlp-double", transcriptPath: tDouble });
+    const doubleReplies = fake.cardReplies.filter(r => r.rootId === doubleRoot);
+    assert.equal(doubleReplies.length, 1);
+    assert.ok(doubleReplies[0].key?.endsWith(":audit_fallback"));
+    assert.match(JSON.stringify(doubleReplies[0].card), /code 230028/);
+    assert.equal(stateStore.findByConversationId("conv-dlp-double")?.lastSyncedStep, 1);
+    assert.ok(attemptedKeys.some(k => k.includes("conv-dlp-double") && k.endsWith(":masked")));
+    assert.ok(attemptedKeys.some(k => k.includes("conv-dlp-double") && k.endsWith(":audit_fallback")));
+
+    // Subsequent periodic backfill emits 0 for both DLP conversations.
+    const doubleCountBefore = fake.cardReplies.filter(r => r.rootId === doubleRoot).length;
+    await engine.handleStopHook({ conversationId: "conv-dlp-double", transcriptPath: tDouble });
+    assert.equal(fake.cardReplies.filter(r => r.rootId === doubleRoot).length, doubleCountBefore);
+
+    // 3. Non-230028 transient HTTP 503 still throws, does NOT advance cursor, and retries cleanly when recovered!
+    await assert.rejects(
+      () => engine.handleStopHook({ conversationId: "conv-transient", transcriptPath: tTransient }),
+      /HTTP 503/,
+    );
+    assert.equal(fake.cardReplies.filter(r => r.rootId === transientRoot).length, 0);
+    assert.equal(stateStore.findByConversationId("conv-transient")?.lastSyncedStep, undefined);
+
+    // Recover network and verify periodic backfill delivers the original unmasked message cleanly!
+    fake.setReplyCardHook(undefined);
+    await stateStore.updateConversationMeta("conv-transient", { status: "running" });
+    const backfillRes = await engine.syncPinnedAndDirectoryIfChanged();
+    assert.equal(backfillRes.backfilledEntries, 1);
+    const transientReplies = fake.cardReplies.filter(r => r.rootId === transientRoot);
+    assert.equal(transientReplies.length, 1);
+    assert.match(JSON.stringify(transientReplies[0].card), /正常回复，遭遇临时 503 网络波动/);
+    assert.equal(stateStore.findByConversationId("conv-transient")?.lastSyncedStep, 1);
   });
 });

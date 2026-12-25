@@ -52,7 +52,7 @@
 | 飞书 1v1 | `/on` · `/off` | 开启或暂停交接（关闭后卡片原地置灰） |
 | 飞书 1v1 | `/status` · `/reset` | 查看连接状态，或清空聊天后重建卡片 |
 | Antigravity | `/handover` · `/handback` | 在桌面端切换交接开关 |
-| 终端 | `agy-lark-relay status` · `uninstall --purge-config` | 查看状态或卸载并清理配置 |
+| 终端 | `agy-lark-relay status` · `watchdog install` · `uninstall --purge-config` | 查看状态、安装 macOS 崩溃看门狗或卸载清理配置 |
 
 ## 工作原理
 

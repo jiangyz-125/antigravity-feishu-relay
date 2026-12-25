@@ -12,9 +12,10 @@ import {
   clipChars,
   computeDirectoryFingerprint,
   computeLiveCardFingerprint,
-  splitMarkdownCards,
+  splitMarkdownChunks,
   type LiveStatusCardInput,
 } from "./feishu/cards.js";
+import { extractFeishuErrorDetails } from "./feishu/gateway.js";
 import { inspectLocalImageFile } from "./feishu/media.js";
 import { ReactionTracker, type ReactionOutcome } from "./feishu/reactions.js";
 import { imageKeyPattern } from "./feishu/wire.js";
@@ -67,6 +68,38 @@ const DEFAULT_CALLBACK_DEADLINE_MS = 2000;
 const LIVE_CARD_PATCH_CONCURRENCY = 4;
 const MAX_UPLOAD_IMAGES_PER_REPLY = 4;
 const MD_IMAGE_TOKEN_RE = /!\[([^\]]*)\]\(([^)\r\n]+)\)/g;
+const FEISHU_CONTENT_AUDIT_CODE = 230028;
+const FEISHU_AUDIT_FALLBACK_NOTICE =
+  "⚠️ 本条消息触发飞书敏感内容审核（code 230028），原文已隐藏，请在桌面端查看。";
+const EMAIL_ADDRESS_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const CN_ID_NUMBER_RE =
+  /(?<![0-9A-Za-z])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z])/g;
+const CN_MOBILE_NUMBER_RE = /(?<![0-9A-Za-z])(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d{4}){2}(?![0-9A-Za-z])/g;
+
+export function isFeishuContentAuditError(err: unknown): boolean {
+  if (!err) return false;
+  const details = extractFeishuErrorDetails(err);
+  if (details.code === FEISHU_CONTENT_AUDIT_CODE) return true;
+  if (typeof err === "object" && "code" in err && Number((err as { code?: unknown }).code) === FEISHU_CONTENT_AUDIT_CODE) {
+    return true;
+  }
+  const text = [
+    err instanceof Error ? err.message : typeof err === "string" ? err : "",
+    details.msg ?? "",
+  ].join(" ");
+  return (
+    /\bcode\s*[:=]?\s*230028\b/i.test(text) ||
+    /do\s+not\s+pass\s+the\s+audit/i.test(text) ||
+    /contain\s+sensitive\s+data/i.test(text)
+  );
+}
+
+export function maskSensitiveForFeishuAudit(text: string): string {
+  return text
+    .replace(EMAIL_ADDRESS_RE, "[邮箱已脱敏]")
+    .replace(CN_ID_NUMBER_RE, "[证件号已脱敏]")
+    .replace(CN_MOBILE_NUMBER_RE, "[号码已脱敏]");
+}
 
 async function runWithConcurrency<T>(
   items: readonly T[],
@@ -876,9 +909,12 @@ export class RelayEngine {
 
       if (isFailure && syncRes.syncedAssistantCount === 0) {
         const detail = errorDetail ?? "执行异常中止";
-        await this.opts.gateway.replyCardInThread(
+        await this.replyCardWithAuditFallback(
           current.threadRootId,
           buildHeadlessMarkdownCard(`⚠️ **桌面端执行中止**\n\n${detail}`),
+          () => buildHeadlessMarkdownCard(`⚠️ **桌面端执行中止**\n\n${maskSensitiveForFeishuAudit(detail)}`),
+          undefined,
+          `stop-error ${current.conversationId}`,
         );
         pushedNewReply = true;
       }
@@ -1045,9 +1081,13 @@ export class RelayEngine {
       lines.push("");
       lines.push("请直接在本 Thread 回复你的选择。");
 
-      await this.opts.gateway.replyCardInThread(
+      const questionBody = lines.join("\n");
+      await this.replyCardWithAuditFallback(
         current.threadRootId,
-        buildHeadlessMarkdownCard(lines.join("\n")),
+        buildHeadlessMarkdownCard(questionBody),
+        () => buildHeadlessMarkdownCard(maskSensitiveForFeishuAudit(questionBody)),
+        undefined,
+        `ask-question ${current.conversationId}`,
       );
 
       const now = new Date().toISOString();
@@ -1881,10 +1921,13 @@ export class RelayEngine {
     for (const entry of entriesToEmit) {
       if (entry.kind === "user") {
         const imageKeys = await this.uploadLocalImagePaths(entry.imagePaths);
-        const replyRes = await this.opts.gateway.replyCardInThread(
+        const key = `sync:${conversationId}:${mapping.threadRootId}:user:${entry.stepIndex}`;
+        const replyRes = await this.replyCardWithAuditFallback(
           mapping.threadRootId,
           buildDesktopUserCard(entry.text, { hasImage: entry.hasImage, imageKeys }),
-          `sync:${conversationId}:${mapping.threadRootId}:user:${entry.stepIndex}`,
+          () => buildDesktopUserCard(maskSensitiveForFeishuAudit(entry.text), { hasImage: entry.hasImage, imageKeys }),
+          key,
+          `user ${conversationId} step=${entry.stepIndex}`,
         );
         if (replyRes.threadId) latestThreadId = replyRes.threadId;
         await this.opts.stateStore.markSynced(conversationId, entry.stepIndex);
@@ -1892,12 +1935,16 @@ export class RelayEngine {
         syncedUserCount++;
       } else {
         const resolvedText = await this.resolveReplyMarkdownImages(entry.text);
-        const cards = splitMarkdownCards(resolvedText);
-        for (let i = 0; i < cards.length; i++) {
-          const replyRes = await this.opts.gateway.replyCardInThread(
+        const chunks = splitMarkdownChunks(resolvedText);
+        for (let i = 0; i < chunks.length; i++) {
+          const chunk = chunks[i];
+          const key = `sync:${conversationId}:${mapping.threadRootId}:assistant:${entry.stepIndex}:${i}`;
+          const replyRes = await this.replyCardWithAuditFallback(
             mapping.threadRootId,
-            cards[i],
-            `sync:${conversationId}:${mapping.threadRootId}:assistant:${entry.stepIndex}:${i}`,
+            buildHeadlessMarkdownCard(chunk),
+            () => buildHeadlessMarkdownCard(maskSensitiveForFeishuAudit(chunk)),
+            key,
+            `assistant ${conversationId} step=${entry.stepIndex} part=${i}`,
           );
           if (replyRes.threadId) latestThreadId = replyRes.threadId;
         }
@@ -1923,6 +1970,44 @@ export class RelayEngine {
       latestAssistantReply,
       latestStepIndex: Math.max(afterStepIndex, batch.latestStepIndex),
     };
+  }
+
+  private async replyCardWithAuditFallback(
+    threadRootId: string,
+    normalCard: Record<string, unknown>,
+    buildMaskedCard: () => Record<string, unknown>,
+    key: string | undefined,
+    contextLabel: string,
+  ): Promise<{ messageId: string; threadId?: string }> {
+    try {
+      return await this.opts.gateway.replyCardInThread(threadRootId, normalCard, key);
+    } catch (error) {
+      if (!isFeishuContentAuditError(error)) {
+        throw error;
+      }
+      this.log(
+        `Feishu content audit (code 230028) blocked ${contextLabel}; retrying with sensitive data masked.`,
+      );
+      try {
+        return await this.opts.gateway.replyCardInThread(
+          threadRootId,
+          buildMaskedCard(),
+          key ? `${key}:masked` : undefined,
+        );
+      } catch (maskedError) {
+        if (!isFeishuContentAuditError(maskedError)) {
+          throw maskedError;
+        }
+        this.log(
+          `Masked retry still blocked by Feishu content audit (code 230028) for ${contextLabel}; sending fallback notice.`,
+        );
+        return await this.opts.gateway.replyCardInThread(
+          threadRootId,
+          buildHeadlessMarkdownCard(FEISHU_AUDIT_FALLBACK_NOTICE),
+          key ? `${key}:audit_fallback` : undefined,
+        );
+      }
+    }
   }
 
   private async uploadLocalImagePaths(paths?: string[]): Promise<string[]> {
